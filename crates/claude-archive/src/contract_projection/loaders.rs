@@ -50,7 +50,14 @@ type ArtifactRow = (
     Option<String>,
 );
 
-pub(super) const TIMESTAMP_TEXT: &str = "'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'";
+/// The `to_char` format of a wire timestamp. A macro rather than a constant, so that `concat!`
+/// keeps each query that uses it one static string, which is the only SQL text `sqlx` accepts.
+macro_rules! timestamp_text {
+    () => {
+        "'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'"
+    };
+}
+pub(super) use timestamp_text;
 
 pub(super) struct ProjectRecord {
     pub(super) project: AiProject,
@@ -270,9 +277,11 @@ pub(super) async fn load_conversations(
     omitted: &mut Omitted,
     only: Option<&[Uuid]>,
 ) -> Result<Vec<AiConversation>, ReparseError> {
-    let rows: Vec<ConversationRow> = sqlx::query_as(&format!(
+    let rows: Vec<ConversationRow> = sqlx::query_as(concat!(
         "select c.conversation_id, c.external_conversation_id, c.title, c.project_id,
-                to_char(c.provider_created_at at time zone 'UTC', {TIMESTAMP_TEXT}),
+                to_char(c.provider_created_at at time zone 'UTC', ",
+        timestamp_text!(),
+        "),
                 c.parser_name, c.parser_version
          from claude_archive.conversations c
          join claude_archive.export_observations o
@@ -327,6 +336,17 @@ struct Messages {
     warnings: Vec<WarningEnvelope>,
 }
 
+/// The message rows of one conversation in presentation order.
+const MESSAGE_ROWS: &str = concat!(
+    "select message_id, external_message_id, parent_message_id, role, model,
+            to_char(provider_created_at at time zone 'UTC', ",
+    timestamp_text!(),
+    "),
+            parser_name, parser_version
+     from claude_archive.messages where conversation_id = $1
+     order by source_ordinal nulls last, first_seen_at, message_id"
+);
+
 /// The messages of one conversation in presentation order, or `None` when a row has no stamp.
 ///
 /// A message whose provider role is `internal` or unknown has no contract author role: it is left
@@ -336,16 +356,10 @@ async fn load_messages(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
 ) -> Result<Option<Messages>, ReparseError> {
-    let rows: Vec<MessageRow> = sqlx::query_as(&format!(
-        "select message_id, external_message_id, parent_message_id, role, model,
-                to_char(provider_created_at at time zone 'UTC', {TIMESTAMP_TEXT}),
-                parser_name, parser_version
-         from claude_archive.messages where conversation_id = $1
-         order by source_ordinal nulls last, first_seen_at, message_id"
-    ))
-    .bind(conversation_id)
-    .fetch_all(&mut **transaction)
-    .await?;
+    let rows: Vec<MessageRow> = sqlx::query_as(MESSAGE_ROWS)
+        .bind(conversation_id)
+        .fetch_all(&mut **transaction)
+        .await?;
     let message_ids: Vec<Uuid> = rows.iter().map(|row| row.0).collect();
     let part_rows: Vec<(Uuid, String, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
         "select message_id, part_kind, body, payload from claude_archive.content_parts

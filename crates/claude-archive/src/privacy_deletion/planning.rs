@@ -707,7 +707,7 @@ async fn add_blob_rows(
     transaction: &mut Transaction<'_, Postgres>,
     inventory: &mut Vec<DeletionInventoryItem>,
     kind: DeletionItemKind,
-    query: &str,
+    query: &'static str,
     account_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     let rows: Vec<(Uuid, String)> = sqlx::query_as(query)
@@ -724,7 +724,7 @@ async fn add_uuid_rows(
     transaction: &mut Transaction<'_, Postgres>,
     inventory: &mut Vec<DeletionInventoryItem>,
     kind: DeletionItemKind,
-    query: &str,
+    query: &'static str,
     account_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     let ids: Vec<Uuid> = sqlx::query_scalar(query)
@@ -739,7 +739,7 @@ async fn add_uuid_rows_for_exports(
     transaction: &mut Transaction<'_, Postgres>,
     inventory: &mut Vec<DeletionInventoryItem>,
     kind: DeletionItemKind,
-    query: &str,
+    query: &'static str,
     export_ids: &[Uuid],
 ) -> Result<(), sqlx::Error> {
     let ids: Vec<Uuid> = sqlx::query_scalar(query)
@@ -754,7 +754,7 @@ async fn add_uuid_blob_rows_for_exports(
     transaction: &mut Transaction<'_, Postgres>,
     inventory: &mut Vec<DeletionInventoryItem>,
     kind: DeletionItemKind,
-    query: &str,
+    query: &'static str,
     export_ids: &[Uuid],
     action: DeletionAction,
 ) -> Result<(), sqlx::Error> {

@@ -11,7 +11,6 @@ use ratatoskr_claude_archive::{
     ArchiveError, ArchiveExtractor, ArchiveInspector, ArchiveLimit, BlobRef, BlobStore, Config,
     MediaDisposition, MediaType, UnsafeEntryKind,
 };
-use sha2::{Digest as _, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -263,7 +262,7 @@ fn extraction_stores_validated_entry_with_raw_digest_provenance() {
     );
     assert_eq!(
         artifact.provenance().raw_digest_hex(),
-        format!("{:x}", Sha256::digest(&archive))
+        ratatoskr_claude_archive::test_support::sha256_hex(&archive)
     );
     assert_eq!(artifact.provenance().entry_path(), "manifest.json");
     assert_eq!(

@@ -16,7 +16,6 @@ use ratatoskr_claude_archive::{
     AcquisitionMode, ArchiveIdentity, BlobStore, Database, InitialImportWorker, Limits,
     ParserRegistry, PlatformOperation, PlatformUsers, ReceiptOutcome, TenantClaim,
 };
-use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 /// Bytes the inspector refuses, so the import fails permanently.
@@ -71,7 +70,7 @@ async fn upload(
         std::io::Cursor::new(NOT_AN_ARCHIVE),
         1_048_576,
         &ArchiveIdentity {
-            sha256: format!("{:x}", Sha256::digest(NOT_AN_ARCHIVE)),
+            sha256: ratatoskr_claude_archive::test_support::sha256_hex(NOT_AN_ARCHIVE),
             byte_size: u64::try_from(NOT_AN_ARCHIVE.len()).expect("fixture length fits"),
         },
         PlatformOperation { operation_id },

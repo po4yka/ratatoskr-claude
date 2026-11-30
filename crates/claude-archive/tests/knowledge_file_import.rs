@@ -28,7 +28,7 @@ const GARDEN_PLAN: &[u8] = b"garden plan";
 const TAMPERED_PLAN: &[u8] = b"tampered plan";
 
 fn digest_of(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    ratatoskr_claude_archive::test_support::sha256_hex(bytes)
 }
 
 /// One knowledge file of the documented synthetic export.

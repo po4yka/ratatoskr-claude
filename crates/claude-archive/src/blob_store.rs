@@ -596,7 +596,7 @@ fn is_canonical_sha256(digest_hex: &str) -> bool {
 }
 
 /// Lowercase hexadecimal encoding, hand-rolled: the fleet carries no hex crate.
-fn encode_digest(bytes: &[u8]) -> String {
+pub(crate) fn encode_digest(bytes: &[u8]) -> String {
     let mut encoded = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         let _ignored = write!(encoded, "{byte:02x}");

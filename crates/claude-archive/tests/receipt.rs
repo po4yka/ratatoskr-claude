@@ -573,8 +573,6 @@ async fn platform_archive_receipt_refuses_mismatched_digest_without_storing() {
 
 #[tokio::test]
 async fn raw_receipt_is_nonterminal_until_restart_safe_import_completes() {
-    use sha2::{Digest as _, Sha256};
-
     let db = TestDatabase::create()
         .await
         .expect("a disposable database applies the definition");
@@ -585,7 +583,7 @@ async fn raw_receipt_is_nonterminal_until_restart_safe_import_completes() {
     };
     let (blob_root, store) = open_store("receipt-platform-terminal-report");
     let payload = synthetic_zip();
-    let digest = format!("{:x}", Sha256::digest(&payload));
+    let digest = ratatoskr_claude_archive::test_support::sha256_hex(&payload);
     let operation_id = Uuid::now_v7();
 
     ratatoskr_claude_archive::receipt::receive_platform_operation_archive(
@@ -650,8 +648,6 @@ async fn raw_receipt_is_nonterminal_until_restart_safe_import_completes() {
 
 #[tokio::test]
 async fn permanent_import_failure_is_terminal_and_reported_once() {
-    use sha2::{Digest as _, Sha256};
-
     let db = TestDatabase::create()
         .await
         .expect("a disposable database applies the definition");
@@ -671,7 +667,7 @@ async fn permanent_import_failure_is_terminal_and_reported_once() {
         std::io::Cursor::new(payload),
         10 * 1024 * 1024 * 1024,
         &ArchiveIdentity {
-            sha256: format!("{:x}", Sha256::digest(payload)),
+            sha256: ratatoskr_claude_archive::test_support::sha256_hex(payload),
             byte_size: u64::try_from(payload.len()).expect("fixture length fits"),
         },
         PlatformOperation { operation_id },
@@ -718,8 +714,6 @@ async fn permanent_import_failure_is_terminal_and_reported_once() {
 
 #[tokio::test]
 async fn duplicate_digest_reports_terminal_result_for_each_bound_operation() {
-    use sha2::{Digest as _, Sha256};
-
     let db = TestDatabase::create()
         .await
         .expect("a disposable database applies the definition");
@@ -730,7 +724,7 @@ async fn duplicate_digest_reports_terminal_result_for_each_bound_operation() {
     };
     let (blob_root, store) = open_store("receipt-platform-duplicate-operations");
     let payload = synthetic_zip();
-    let digest = format!("{:x}", Sha256::digest(&payload));
+    let digest = ratatoskr_claude_archive::test_support::sha256_hex(&payload);
     let operations = [Uuid::now_v7(), Uuid::now_v7()];
 
     for operation_id in operations {

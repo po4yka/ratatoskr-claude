@@ -12,7 +12,6 @@ use ratatoskr_claude_archive::privacy_deletion::{
     PrivacyDeletionExecutor, PrivacyDeletionPlanner, RawExportDeletionPlanRequest,
     ResolvedDeletionBlob,
 };
-use sha2::Digest as _;
 use uuid::Uuid;
 
 use crate::cumulative::{self, Series};
@@ -63,7 +62,7 @@ pub(crate) fn export(version: u8) -> serde_json::Value {
             "id": "knowledge-newest-only",
             "filename": "newest-only.txt",
             "media_type": "text/plain",
-            "sha256": format!("{:x}", sha2::Sha256::digest(&bytes)),
+            "sha256": ratatoskr_claude_archive::test_support::sha256_hex(&bytes),
             "bytes": bytes,
         }));
     }

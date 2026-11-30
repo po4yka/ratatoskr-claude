@@ -14,6 +14,14 @@ use uuid::Uuid;
 
 use crate::database::{Database, PersistenceError};
 
+/// The lowercase hexadecimal SHA-256 digest of `bytes`, as the archive records it.
+#[must_use]
+pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
+    use sha2::Digest as _;
+
+    crate::blob_store::encode_digest(&sha2::Sha256::digest(bytes))
+}
+
 /// How many connections one test may hold. The suite runs several test
 /// binaries at once and each test owns a database, so larger pools exhaust
 /// the server's connection budget before they make anything faster.
@@ -109,20 +117,18 @@ impl TestDatabase {
             .await
             .map_err(PersistenceError::Connect)?;
         // The name is generated from a UUID, so it cannot carry an injection;
-        // PostgreSQL has no bind parameters for identifiers in DDL.
+        // PostgreSQL has no bind parameters for identifiers in DDL. That is
+        // the whole basis of the `AssertSqlSafe` below.
         //
         // The locale is stated rather than inherited from template1, whose
         // collation is a property of whatever cluster happened to start:
         // ICU here matches compose.yaml, CI, and every other repository in
         // the fleet that checks text ordering against this one.
         admin
-            .execute(
-                format!(
-                    r#"create database "{name}" template template0
-                       locale_provider icu icu_locale 'und-x-icu' encoding 'UTF8'"#
-                )
-                .as_str(),
-            )
+            .execute(sqlx::AssertSqlSafe(format!(
+                r#"create database "{name}" template template0
+                   locale_provider icu icu_locale 'und-x-icu' encoding 'UTF8'"#
+            )))
             .await
             .map_err(PersistenceError::Query)?;
         admin.close().await;
@@ -165,8 +171,12 @@ impl TestDatabase {
             .connect(&admin_url())
             .await
             .map_err(PersistenceError::Connect)?;
+        // The name is the UUID-generated one from `create`, as there.
         admin
-            .execute(format!(r#"drop database if exists "{}" with (force)"#, self.name).as_str())
+            .execute(sqlx::AssertSqlSafe(format!(
+                r#"drop database if exists "{}" with (force)"#,
+                self.name
+            )))
             .await
             .map_err(PersistenceError::Query)?;
         admin.close().await;

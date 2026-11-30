@@ -185,10 +185,13 @@ impl Rig {
 
     /// The first fact row the pump offers, which belongs to the deleted owner.
     async fn first_fact_row(&self) -> Uuid {
-        sqlx::query_scalar(&format!(
-            "select event_id from claude_archive.outbox_events
+        sqlx::query_scalar(
+            // The only interpolation is the `FACT_TYPES` constant of this file.
+            sqlx::AssertSqlSafe(format!(
+                "select event_id from claude_archive.outbox_events
              where published_at is null and {FACT_TYPES} order by occurred_at, event_id limit 1"
-        ))
+            )),
+        )
         .fetch_one(self.pool())
         .await
         .expect("a fact row is pending")
@@ -242,10 +245,13 @@ fn commands_for<'a>(all: &'a [Command], owner: &str) -> Vec<&'a Command> {
 async fn a_row_deleted_before_the_pump_locks_it_is_never_published() {
     let rig = Rig::open("in-flight-before-lock", Duration::from_mins(2)).await;
     let fact_rows = || async {
-        sqlx::query_scalar::<_, Uuid>(&format!(
-            "select event_id from claude_archive.outbox_events
+        sqlx::query_scalar::<_, Uuid>(
+            // The only interpolation is the `FACT_TYPES` constant of this file.
+            sqlx::AssertSqlSafe(format!(
+                "select event_id from claude_archive.outbox_events
              where tenant_ref = $1 and {FACT_TYPES}"
-        ))
+            )),
+        )
         .bind(owner())
         .fetch_all(rig.pool())
         .await

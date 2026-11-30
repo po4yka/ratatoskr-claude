@@ -68,7 +68,7 @@ async fn receive(db: &TestDatabase, store: &BlobStore, account: Uuid, archive: &
         std::io::Cursor::new(archive),
         10 * 1024 * 1024 * 1024,
         &ArchiveIdentity {
-            sha256: format!("{:x}", Sha256::digest(archive)),
+            sha256: ratatoskr_claude_archive::test_support::sha256_hex(archive),
             byte_size: u64::try_from(archive.len()).expect("the fixture length fits"),
         },
         PlatformOperation {
@@ -94,7 +94,9 @@ fn incompressible(length: usize) -> String {
     let mut text = String::new();
     let mut block = Sha256::digest(b"fact-size-guard");
     while text.len() < length {
-        write!(text, "{block:x}").expect("writing to a String cannot fail");
+        for byte in &block {
+            write!(text, "{byte:02x}").expect("writing to a String cannot fail");
+        }
         block = Sha256::digest(block);
     }
     text.truncate(length);

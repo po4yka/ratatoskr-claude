@@ -25,7 +25,6 @@ use ratatoskr_claude_archive::{
 };
 use ratatoskr_event_envelope::EventEnvelope;
 use ratatoskr_identifiers::TenantRef;
-use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 const PLATFORM_USER: &str = "018f0000-0000-7000-8000-0000000000c1";
@@ -187,7 +186,7 @@ async fn import_export(label: &str, mapped: bool, archive_bytes: Vec<u8>) -> Imp
         std::io::Cursor::new(&archive_bytes),
         10 * 1024 * 1024 * 1024,
         &ArchiveIdentity {
-            sha256: format!("{:x}", Sha256::digest(&archive_bytes)),
+            sha256: ratatoskr_claude_archive::test_support::sha256_hex(&archive_bytes),
             byte_size: u64::try_from(archive_bytes.len()).expect("the fixture length fits"),
         },
         PlatformOperation {

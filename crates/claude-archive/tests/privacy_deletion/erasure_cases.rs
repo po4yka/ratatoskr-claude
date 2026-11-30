@@ -235,7 +235,10 @@ async fn privacy_residue_snapshot(
     for table in tables {
         let query =
             format!("select to_jsonb(row_value)::text from claude_archive.\"{table}\" row_value");
-        let rows: Vec<String> = sqlx::query_scalar(&query).fetch_all(pool).await?;
+        // The table name comes from the catalogue query above, not from input.
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .fetch_all(pool)
+            .await?;
         if !rows.is_empty() {
             nonempty_tables.insert(table.clone());
         }

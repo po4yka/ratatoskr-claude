@@ -59,9 +59,10 @@ async fn dangling_blob_references(pool: &PgPool, store: &BlobStore) -> Vec<Strin
     );
     let mut dangling = Vec::new();
     for (table, column) in columns {
-        let keys: Vec<String> = sqlx::query_scalar(&format!(
+        // The table and column names come from the catalogue query above, not from input.
+        let keys: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "select distinct {column} from claude_archive.{table} where {column} is not null"
-        ))
+        )))
         .fetch_all(pool)
         .await
         .expect("the blob references are readable");

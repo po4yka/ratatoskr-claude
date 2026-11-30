@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 
 use super::loaders::{
     ARCHIVE_IMPORTED, ARTIFACT_ADDED, ARTIFACT_UPDATED, ArtifactScope, CONVERSATION_ADDED,
-    CONVERSATION_UPDATED, PROJECT_ADDED, PROJECT_UPDATED, TIMESTAMP_TEXT, latest_envelope,
-    load_artifacts, load_conversations, load_projects,
+    CONVERSATION_UPDATED, PROJECT_ADDED, PROJECT_UPDATED, latest_envelope, load_artifacts,
+    load_conversations, load_projects, timestamp_text,
 };
 use super::*;
 use crate::announced_subjects;
@@ -429,10 +429,12 @@ async fn after(
     tombstoned_at: WireTimestamp,
     ordinal: usize,
 ) -> Result<WireTimestamp, ReparseError> {
-    let rendered: String = sqlx::query_scalar(&format!(
+    let rendered: String = sqlx::query_scalar(concat!(
         "select to_char(($1::timestamptz + interval '1 millisecond'
                          + $2::int * interval '1 microsecond') at time zone 'UTC',
-                        {TIMESTAMP_TEXT})"
+                        ",
+        timestamp_text!(),
+        ")"
     ))
     .bind(tombstoned_at.to_string())
     .bind(i32::try_from(ordinal).unwrap_or(i32::MAX))

@@ -80,7 +80,7 @@ pub(super) async fn add_dependent_closure(
 
 async fn ids(
     transaction: &mut Transaction<'_, Postgres>,
-    query: &str,
+    query: &'static str,
     parents: &[Uuid],
 ) -> Result<Vec<Uuid>, sqlx::Error> {
     if parents.is_empty() {
@@ -94,7 +94,7 @@ async fn ids(
 
 async fn id_blobs(
     transaction: &mut Transaction<'_, Postgres>,
-    query: &str,
+    query: &'static str,
     parents: &[Uuid],
 ) -> Result<Vec<(Uuid, Option<String>)>, sqlx::Error> {
     if parents.is_empty() {

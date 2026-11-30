@@ -252,7 +252,7 @@ async fn insert_versions(
 
 async fn scope_id(
     tx: &mut Transaction<'_, Postgres>,
-    query: &str,
+    query: &'static str,
     account_id: Uuid,
     external: Option<&str>,
 ) -> Result<Option<Uuid>, sqlx::Error> {

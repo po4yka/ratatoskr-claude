@@ -13,7 +13,6 @@ use ratatoskr_claude_archive::{
     AcquisitionMode, ArchiveIdentity, BlobRef, BlobStore, MediaType, PlatformOperation,
     ReceiptError, ReceiptOutcome, TenantClaim, TenantScope,
 };
-use sha2::Digest as _;
 use sqlx::Row as _;
 use uuid::Uuid;
 
@@ -113,7 +112,7 @@ async fn a_tenant_token_receipt_still_requires_an_existing_account() {
     let root = temp_root("platform-account-token");
     let store = BlobStore::open(&root).expect("the store opens");
     let payload = b"token archive".to_vec();
-    let digest = format!("{:x}", sha2::Sha256::digest(&payload));
+    let digest = ratatoskr_claude_archive::test_support::sha256_hex(&payload);
 
     let result = ratatoskr_claude_archive::receipt::receive_platform_operation_archive(
         &db.database,

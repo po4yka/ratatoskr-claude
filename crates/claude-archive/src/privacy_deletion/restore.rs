@@ -86,25 +86,31 @@ pub(super) async fn restore_retained_versions(
 /// whatever it holds: the scope removes it, or no export ever observed it. Only the accounts the
 /// request owns (and locked) are read, so another tenant's row is never rewritten.
 async fn stale(tx: &mut Tx<'_>, kind: &str, accounts: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
-    let (table, key) = if kind == PROJECT {
-        ("projects", "project_id")
-    } else {
-        ("conversations", "conversation_id")
-    };
-    sqlx::query_scalar(&format!(
-        "select r.{key} from claude_archive.{table} r
+    // One static text per table: sqlx accepts no SQL text that is built at run time.
+    let query = if kind == PROJECT {
+        "select r.project_id from claude_archive.projects r
          where r.account_id = any($2) and r.content_digest is not null
            and exists (select 1 from claude_archive.export_observations o
-                       where o.subject_kind = $1 and o.subject_id = r.{key})
+                       where o.subject_kind = $1 and o.subject_id = r.project_id)
            and not exists (select 1 from claude_archive.export_observations o
-                           where o.subject_kind = $1 and o.subject_id = r.{key}
+                           where o.subject_kind = $1 and o.subject_id = r.project_id
                              and o.content_digest = r.content_digest)
-         order by r.{key}"
-    ))
-    .bind(kind)
-    .bind(accounts)
-    .fetch_all(&mut **tx)
-    .await
+         order by r.project_id"
+    } else {
+        "select r.conversation_id from claude_archive.conversations r
+         where r.account_id = any($2) and r.content_digest is not null
+           and exists (select 1 from claude_archive.export_observations o
+                       where o.subject_kind = $1 and o.subject_id = r.conversation_id)
+           and not exists (select 1 from claude_archive.export_observations o
+                           where o.subject_kind = $1 and o.subject_id = r.conversation_id
+                             and o.content_digest = r.content_digest)
+         order by r.conversation_id"
+    };
+    sqlx::query_scalar(query)
+        .bind(kind)
+        .bind(accounts)
+        .fetch_all(&mut **tx)
+        .await
 }
 
 /// The conversations the request keeps because a retained export also observed them.

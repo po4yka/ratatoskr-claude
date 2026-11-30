@@ -108,7 +108,9 @@ fn restore(
 ) -> Result<(), BlobRegistrationError> {
     let bytes = staged
         .iter()
-        .find(|bytes| format!("{:x}", Sha256::digest(bytes)) == reference.digest_hex)
+        .find(|bytes| {
+            crate::blob_store::encode_digest(&Sha256::digest(bytes)) == reference.digest_hex
+        })
         .ok_or(BlobRegistrationError::Erased { digest_hex })?;
     store.store(reference.media_type.clone(), bytes)?;
     Ok(())

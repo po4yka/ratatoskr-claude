@@ -22,7 +22,6 @@ use ratatoskr_claude_archive::privacy_deletion::{
     PrivacyDeletionPlanner, TenantDeletionPlanRequest,
 };
 use ratatoskr_event_envelope::EventEnvelope;
-use sha2::Digest as _;
 use survivor_series::{Cumulative, SECOND, THIRD, export, import_series, import_three};
 use uuid::Uuid;
 
@@ -69,7 +68,8 @@ impl Cumulative {
         } else {
             "conversations p on p.conversation_id = o.subject_id and p.external_conversation_id"
         };
-        sqlx::query_as(&format!(
+        // `table` is one of the two literal join clauses above.
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select o.export_id, o.content_digest, v.snapshot ->> $3
              from claude_archive.export_observations o
              join claude_archive.{table} = $2
@@ -77,7 +77,7 @@ impl Cumulative {
                on v.entity_kind = o.subject_kind and v.entity_id = o.subject_id
               and v.content_digest = o.content_digest
              where o.subject_kind = $1 order by o.export_id"
-        ))
+        )))
         .bind(kind)
         .bind(external)
         .bind(field)
@@ -185,9 +185,10 @@ impl Cumulative {
         .expect("the tables are listed");
         let mut holding = Vec::new();
         for table in tables {
-            let rows: i64 = sqlx::query_scalar(&format!(
+            // The table name comes from the catalogue query above, not from input.
+            let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "select count(*) from claude_archive.\"{table}\" row where row::text like $1"
-            ))
+            )))
             .bind(format!("%{needle}%"))
             .fetch_one(self.series.pool())
             .await
@@ -278,7 +279,7 @@ impl Cumulative {
         .expect("the snapshots are countable")
     }
 
-    async fn count(&self, query: &str) -> i64 {
+    async fn count(&self, query: &'static str) -> i64 {
         sqlx::query_scalar(query)
             .fetch_one(self.series.pool())
             .await
@@ -492,11 +493,9 @@ async fn deleting_the_newest_export_restores_the_intermediate_project_conversati
 #[tokio::test]
 async fn a_knowledge_file_only_the_deleted_export_presented_is_removed_with_its_blob() {
     let series = import_three("survivor-knowledge").await;
-    let only_newest = format!(
-        "{:x}",
-        sha2::Sha256::digest(format!("{THIRD} knowledge plan"))
-    );
-    let kept = format!("{:x}", sha2::Sha256::digest(b"garden plan"));
+    let only_newest =
+        ratatoskr_claude_archive::test_support::sha256_hex(format!("{THIRD} knowledge plan"));
+    let kept = ratatoskr_claude_archive::test_support::sha256_hex(b"garden plan");
     let sources_before: Vec<String> = series.sources().await;
     let present_before = series.series.store.locate(&only_newest).is_ok();
     series.delete_export(series.exports[2]).await;

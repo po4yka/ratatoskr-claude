@@ -17,7 +17,6 @@ use ratatoskr_claude_archive::{
     AcquisitionMode, ArchiveIdentity, BlobStore, InitialImportWorker, Limits, ParserRegistry,
     PlatformOperation, PlatformUsers, TenantClaim,
 };
-use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 pub(crate) fn limits() -> Limits {
@@ -110,7 +109,7 @@ pub(crate) async fn receive(db: &TestDatabase, store: &BlobStore, account: Uuid,
         std::io::Cursor::new(archive),
         10 * 1024 * 1024 * 1024,
         &ArchiveIdentity {
-            sha256: format!("{:x}", Sha256::digest(archive)),
+            sha256: ratatoskr_claude_archive::test_support::sha256_hex(archive),
             byte_size: u64::try_from(archive.len()).expect("the fixture length fits"),
         },
         PlatformOperation {

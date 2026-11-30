@@ -43,7 +43,7 @@ pub(super) fn resolved(blobs: &[&Stored]) -> Vec<ResolvedDeletionBlob> {
         .collect()
 }
 
-async fn execute(sql: &str, pool: &PgPool) {
+async fn execute(sql: &'static str, pool: &PgPool) {
     sqlx::raw_sql(sql)
         .execute(pool)
         .await

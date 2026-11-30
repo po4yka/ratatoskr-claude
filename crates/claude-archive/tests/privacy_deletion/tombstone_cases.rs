@@ -18,7 +18,8 @@ const PROJECT: &str = "b3000000-0000-0000-0000-0000000000b1";
 /// The seeded linked conversation plus one project, both observed by the first export.
 async fn seed_unlinked(pool: &sqlx::PgPool, raw: &closure_cases::Stored) {
     seed_linked_conversation(pool, raw).await;
-    sqlx::raw_sql(&format!(
+    // Every interpolated value is a fixture constant.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "delete from claude_archive.knowledge_analysis_links;
          insert into claude_archive.projects
           (project_id, account_id, external_project_id, upstream_state, local_backup_status)
@@ -29,7 +30,7 @@ async fn seed_unlinked(pool: &sqlx::PgPool, raw: &closure_cases::Stored) {
           (subject_kind, subject_id, ai_archive_id, owner_ref, account_id)
          values ('project', '{PROJECT}', 'b2100000-0000-0000-0000-0000000000b1', '{TENANT}',
                  '{ACCOUNT}');"
-    ))
+    )))
     .execute(pool)
     .await
     .expect("the unlinked project seeds");
@@ -212,10 +213,11 @@ async fn a_conversation_retained_by_another_export_is_not_tombstoned_by_itself()
     .execute(db.database.pool())
     .await
     .expect("the second export seeds");
-    sqlx::raw_sql(&format!(
+    // Both interpolated values are fixture constants.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "insert into claude_archive.export_observations (export_id, subject_kind, subject_id)
          values ('{OTHER_EXPORT}', 'conversation', '{CONVERSATION}');"
-    ))
+    )))
     .execute(db.database.pool())
     .await
     .expect("the second export observes the conversation");

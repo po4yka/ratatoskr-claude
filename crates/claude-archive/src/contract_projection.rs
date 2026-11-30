@@ -558,7 +558,9 @@ fn digest(value: &impl serde::Serialize) -> Result<ContentDigest, ArchiveEventEr
     let canonical = canonical_json(value)?;
     Ok(ContentDigest {
         algorithm: DigestAlgorithm::Sha256,
-        hex: DigestHex::parse(&format!("{:x}", Sha256::digest(canonical.as_bytes())))
-            .map_err(|_| ArchiveEventError::Identifier)?,
+        hex: DigestHex::parse(&crate::blob_store::encode_digest(&Sha256::digest(
+            canonical.as_bytes(),
+        )))
+        .map_err(|_| ArchiveEventError::Identifier)?,
     })
 }

@@ -16,7 +16,6 @@ use ratatoskr_claude_archive::portable_export::{
     PortableExportFilter, PortableKnowledgeSource, PortableProject, PortableProvenance,
 };
 use ratatoskr_claude_archive::{BlobStore, MediaType, StoreError};
-use sha2::Digest as _;
 
 fn fixture_state() -> PortableArchiveState {
     PortableArchiveState {
@@ -160,7 +159,7 @@ fn assert_manifest_entry(zip: &mut zip::ZipArchive<Cursor<Vec<u8>>>, entry: &ser
     assert_eq!(entry["byte_length"], member_bytes.len());
     assert_eq!(
         entry["sha256"],
-        format!("{:x}", sha2::Sha256::digest(&member_bytes))
+        ratatoskr_claude_archive::test_support::sha256_hex(&member_bytes)
     );
     assert!(entry["media_type"].is_string());
     assert!(matches!(
@@ -262,7 +261,7 @@ fn identical_state_produces_byte_identical_zip() {
         "members must use one stable lexicographic order"
     );
     assert_eq!(
-        format!("{:x}", sha2::Sha256::digest(&first)),
+        ratatoskr_claude_archive::test_support::sha256_hex(&first),
         "d709dd8a83d89b4a09d51333f5e324095347b4e0eca11387fb4a0f8e47b0f83a",
         "the stable ZIP layout is a portable output contract"
     );

@@ -44,13 +44,16 @@ struct Fact {
 
 /// Marks every fact row published, at a sequence of its own, and returns what each row holds.
 async fn publish_all(pool: &PgPool) -> BTreeMap<Uuid, Fact> {
-    sqlx::query(&format!(
-        "update claude_archive.outbox_events o
+    sqlx::query(
+        // The only interpolation is the `FACT_TYPES` constant of this file.
+        sqlx::AssertSqlSafe(format!(
+            "update claude_archive.outbox_events o
          set published_at = now(), published_stream_seqs = array[1000 + x.n]
          from (select event_id, row_number() over (order by occurred_at, event_id) as n
                from claude_archive.outbox_events where {FACT_TYPES}) x
          where o.event_id = x.event_id"
-    ))
+        )),
+    )
     .execute(pool)
     .await
     .expect("the facts are marked published");
@@ -58,10 +61,13 @@ async fn publish_all(pool: &PgPool) -> BTreeMap<Uuid, Fact> {
 }
 
 async fn facts(pool: &PgPool) -> BTreeMap<Uuid, Fact> {
-    let rows: Vec<FactRow> = sqlx::query_as(&format!(
-        "select event_id, event_type, aggregate_id, tenant_ref, published_stream_seqs
+    let rows: Vec<FactRow> = sqlx::query_as(
+        // The only interpolation is the `FACT_TYPES` constant of this file.
+        sqlx::AssertSqlSafe(format!(
+            "select event_id, event_type, aggregate_id, tenant_ref, published_stream_seqs
          from claude_archive.outbox_events where {FACT_TYPES}"
-    ))
+        )),
+    )
     .fetch_all(pool)
     .await
     .expect("the facts are readable");
