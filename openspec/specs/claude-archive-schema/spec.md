@@ -67,3 +67,14 @@ Deletion audit and report records SHALL retain only internal request or subject 
 
 - **WHEN** a record is inserted whose external provider identifier already exists for the same parent scope, such as a conversation UUID inside one account
 - **THEN** the insert violates a uniqueness constraint and fails
+
+### Requirement: Schema application holds a lock no other service holds
+
+The lock that serializes schema application SHALL be a key that no other Ratatoskr service holds
+in the shared database. Schema application SHALL NOT wait while another service holds any of its
+own advisory-lock keys.
+
+#### Scenario: Another service holds its keys
+- **WHEN** another session in the same database holds every single-`bigint` advisory-lock key the
+  other Ratatoskr services use, and this service applies its schema
+- **THEN** the schema application completes without waiting for that session

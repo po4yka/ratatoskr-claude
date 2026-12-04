@@ -6,10 +6,17 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
 const SCHEMA: &str = include_str!("../../../schema.sql");
-// "ratatoskr" in hexadecimal prefixes the fleet's per-repository schema locks;
-// ordinal 06 belongs to this repository (01 platform, 02 extractor, 03 github,
-// 04 knowledge, 05 instagram).
-const SCHEMA_LOCK: i64 = 0x7261_7461_736b_7206;
+/// The advisory-lock key `apply_schema` holds while it decides and applies.
+///
+/// All services share one database, so this key must differ from every other
+/// service's single-`bigint` advisory-lock key, and nothing in the key itself
+/// guarantees that. The value is the ASCII of `ratacla` followed by `01`, in
+/// the same form as the keys of Vault, Sites, Notes and Telegram. It differs
+/// from every key the fleet held on 2026-12-04; the test
+/// `another_services_advisory_lock_does_not_block_the_schema` holds those keys
+/// and fails if this one matches any of them. A new key in any service must be
+/// checked against that list.
+const SCHEMA_LOCK: i64 = 0x7261_7461_636c_6101;
 
 /// Archive persistence failure with no connection details.
 #[derive(Debug, thiserror::Error)]

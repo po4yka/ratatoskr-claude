@@ -521,3 +521,63 @@ async fn definition_creates_nothing_outside_claude_archive() {
 
     db.cleanup().await.expect("cleanup succeeds");
 }
+
+/// The single-`bigint` advisory-lock keys the other Ratatoskr services hold, as surveyed across the
+/// fleet on 2026-12-04. All services share one database, so a service that holds one of these keys
+/// must not stop this one from applying its schema.
+const OTHER_SERVICES_LOCK_KEYS: [i64; 15] = [
+    0x7261_7461_736b_7201,     // platform schema
+    0x7261_7461_736b_7202,     // extractor schema
+    0x7261_7461_736b_7203,     // github schema
+    0x7261_7461_736b_7204,     // knowledge schema
+    0x7261_7461_736b_7205,     // instagram schema
+    0x7261_7461_736b_7206,     // threads schema
+    0x7261_7461_7468_7202,     // threads relation
+    0x7261_7461_6368_6101,     // chatgpt schema
+    0x7261_7461_7465_6c01,     // telegram schema
+    0x7261_7461_7369_7401,     // sites schema
+    0x7261_7461_6e6f_7401,     // notes schema
+    0x7261_7461_7661_7501,     // vault schema
+    0x7261_7461_7661_7504,     // vault mirror lifecycle
+    0x596f_7574_7562_654d,     // extractor media budget
+    6_941_023_317_588_530_517, // x schema
+];
+
+/// Another service that holds its own advisory-lock key does not block this schema application.
+#[tokio::test]
+async fn another_services_advisory_lock_does_not_block_the_schema() {
+    let db = TestDatabase::create_raw()
+        .await
+        .expect("a fresh disposable database is created");
+
+    // A separate session in the same database holds every other service's key, the way a
+    // neighbour's long `apply_schema` or claim would. Advisory locks are scoped to a database, so
+    // the keys must be held in the one this test applies to.
+    let neighbour = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&ratatoskr_claude_archive::test_support::database_url(
+            db.name(),
+        ))
+        .await
+        .expect("the disposable database is connectable");
+    let mut held = neighbour.acquire().await.expect("a connection is free");
+    sqlx::query("select pg_advisory_lock(key) from unnest($1::bigint[]) as key")
+        .bind(OTHER_SERVICES_LOCK_KEYS.as_slice())
+        .execute(&mut *held)
+        .await
+        .expect("the neighbour takes its keys");
+
+    let applied = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        db.database.apply_schema(),
+    )
+    .await;
+
+    drop(held);
+    neighbour.close().await;
+    db.cleanup().await.expect("cleanup succeeds");
+
+    applied
+        .expect("apply_schema must not wait on another service's advisory-lock key")
+        .expect("the schema applies");
+}
