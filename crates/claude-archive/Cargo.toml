@@ -16,7 +16,7 @@ ratatoskr-error-contracts.workspace = true
 ratatoskr-identifiers.workspace = true
 ratatoskr-operation-contracts.workspace = true
 ratatoskr-event-envelope.workspace = true
-nkeys = { version = "0.4.5", optional = true }
+nkeys = { version = "0.6.0", optional = true }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
