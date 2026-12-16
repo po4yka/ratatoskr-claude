@@ -36,14 +36,14 @@ metrics   = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 uuid      = { version = "1.29.3", features = ["v7"] }
 serde     = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.157"
 thiserror = "2.0.21"
 zip       = { version = "9.9.0", default-features = false, features = ["deflate"] }
-ratatoskr-identifiers = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "1756034314a15d3a83d5c7d15b172da502990e98" }
-ratatoskr-ai-archive-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "1756034314a15d3a83d5c7d15b172da502990e98" }
-ratatoskr-operation-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "1756034314a15d3a83d5c7d15b172da502990e98" }
-ratatoskr-event-envelope = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "1756034314a15d3a83d5c7d15b172da502990e98" }
-ratatoskr-error-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "1756034314a15d3a83d5c7d15b172da502990e98" }
+ratatoskr-identifiers = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "6d0c927a2c21e54f93b2d293c809460d7119320f" }
+ratatoskr-ai-archive-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "6d0c927a2c21e54f93b2d293c809460d7119320f" }
+ratatoskr-operation-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "6d0c927a2c21e54f93b2d293c809460d7119320f" }
+ratatoskr-event-envelope = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "6d0c927a2c21e54f93b2d293c809460d7119320f" }
+ratatoskr-error-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "6d0c927a2c21e54f93b2d293c809460d7119320f" }
 
 [workspace.lints.rust]
 unsafe_code                   = "forbid"
