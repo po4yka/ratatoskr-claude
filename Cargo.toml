@@ -18,12 +18,12 @@ tokio     = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-mu
 tokio-util = { version = "0.7.20", features = ["io-util"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 axum      = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
-async-nats = "0.53.0"
+async-nats = { version = "0.53.0", default-features = false, features = ["server_2_10", "server_2_11", "server_2_12", "server_2_14", "service", "aws-lc-rs", "jetstream", "nkeys", "crypto", "object-store", "kv", "websockets", "nuid"] }
 tower     = { version = "0.5.3", features = ["util"] }
 http-body-util = "0.1.5"
 sqlx      = { version = "0.9.1", default-features = false, features = [
     "runtime-tokio",
-    "tls-rustls-ring",
+    "tls-rustls-aws-lc-rs",
     "postgres",
     "json",
     "uuid",
