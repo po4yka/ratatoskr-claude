@@ -56,18 +56,6 @@ suite creates disposable databases from the embedded schema per test; without th
 fails rather than skips. CI additionally runs the 850-line file ratchet and a guard asserting this
 command list is byte-identical to `.github/workflows/ci.yml`.
 
-## Docs-only OpenSpec gate
-
-In addition to the product gate:
-
-```bash
-git diff --check
-openspec validate --all --strict
-openspec validate --archived
-```
-
-`.github/workflows/openspec.yml` runs the two OpenSpec commands in CI.
-
 ## Local run
 
 ```bash
@@ -193,24 +181,14 @@ minimized and owner-provided real Claude export is a required follow-up blocker:
 until that protected fixture is supplied and exercised locally, the parser does
 not claim compatibility with a current provider export.
 
-## What a clone needs before you plan a change
+## After you clone
 
-A change is planned with OpenSpec, which is a CLI a clone installs for itself. Use the version
-`.github/workflows/openspec.yml` pins, so your terminal and the gate answer the same:
-
-```bash
-npm install --global @fission-ai/openspec@1.10.0
-```
-
-Cross-repository behaviour lives in a store, and registering one is per-machine state that no
-repository can turn on for you — the same kind of step as `git config core.hooksPath .githooks`:
+Turn on the pre-commit hook, which refuses a private key or a credential in a URL. Git cannot turn it on
+for you, so each clone does it once:
 
 ```bash
-git clone git@github.com:po4yka/ratatoskr-workspace.git <path>
-openspec store register <path> --id ratatoskr-workspace
+git config core.hooksPath .githooks
 ```
-
-`openspec doctor` reports whether both are in place.
 
 ## The Rust skills in this repository
 

@@ -1,5 +1,6 @@
 # Claude archive documentation
 
+- `specs/` — current behaviour, one file per capability.
 - `ARCHITECTURE.md` — imports, projects, knowledge, conversations, Artifacts, completeness, and Compliance.
 - `REQUIREMENTS.md` — archive and reconstruction requirements.
 - `DOMAIN.md` — exports, projects, knowledge, graphs, files, Artifacts, and references.

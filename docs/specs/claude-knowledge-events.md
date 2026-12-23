@@ -1,0 +1,112 @@
+# Claude knowledge events
+
+The facts this service publishes about its archives, so that Knowledge can analyse them and remove them from
+search. Provider evidence and archive retention stay with this service. The wire shapes come from
+`ratatoskr-contracts`.
+
+## Subjects
+
+Rows wait in `claude_archive.outbox_events`. The list of types is closed; another type is a fatal error that
+stops the publisher and the process.
+
+| Type | Subject |
+|---|---|
+| `ai_archive.archive.imported.v1` | `evt.` plus the type |
+| `ai_archive.conversation.added.v1`, `ai_archive.conversation.updated.v1` | `evt.` plus the type, for example `evt.ai_archive.conversation.added.v1` |
+| `ai_archive.project.added.v1`, `ai_archive.project.updated.v1` | `evt.` plus the type |
+| `ai_archive.artifact.added.v1`, `ai_archive.artifact.updated.v1` | `evt.` plus the type |
+| `ai_archive.subject.tombstoned.v1` | `evt.` plus the type |
+| `platform.operation.reported.v1` | `evt.ai-archive.claude.operation.reported.v1`, see [operation report](platform-operation-report.md) |
+| `platform.stream_erasure.requested.v1` | `cmd.platform.stream_erasure.requested.v1` |
+
+## Facts of an import
+
+- An import, or a reparse that changed rows, adds its facts in the transaction that persists the rows: the
+  archive-imported fact, then one per project, conversation and Artifact. The first observation is `added`, a
+  changed record is `updated`, and an unchanged revision adds nothing.
+- The owner is the Platform user of the archive account. An account without a mapping emits no fact.
+- Every subject fact carries the export digest and the parser name and version, and references instead of raw
+  archive bytes.
+- An Artifact has one identity per account and scope, for message, conversation, project and unscoped
+  Artifacts alike. A later export observes the existing row.
+- A subject that cannot be projected, for example an Artifact without verified bytes, gets no fact. The import
+  fact counts it in a gap of kind `unprojected_project`, `unprojected_conversation` or
+  `unprojected_artifact`. The archive is then never announced as complete, and a reparse announces the import
+  fact again.
+- An import fact announced again after a reparse keeps the completeness report of the first import.
+- A conversation or Artifact fact whose envelope is larger than `RATATOSKR__RECEIPT__MAX_EVENT_BYTES` (default
+  8000000, range 65536 to 8388608) is not enqueued. The operation report then warns
+  `ai_archive.facts.too_large`.
+
+## Publication
+
+- One pump publishes every row unchanged, with the event id as `Nats-Msg-Id`, and marks it published only after
+  the broker acknowledged it.
+- The first publication of a row is one short transaction: lock the row with `for update skip locked`, publish,
+  mark, commit. A row that is deleted or locked is skipped and never published.
+- The mark must affect exactly one row. Otherwise the pass fails and `claude_archive_outbox_mark_lost_total`
+  rises.
+- Every acknowledged stream sequence is kept in `published_stream_seqs`, ascending and without duplicates. A
+  duplicate acknowledgement carries the first sequence and adds nothing.
+- When the commit after an acknowledgement fails, the sequence is carried in memory and merged into the next
+  successful mark. If the row was deleted meanwhile, the pump enqueues one erasure command for the carried
+  sequences itself, in the owner's name.
+- A refused publish leaves its row unpublished, counts the attempt, records a safe error class and delays the
+  next attempt. The rows behind it go out in the same pass.
+- A body larger than the server's `max_payload` minus 1 KiB is marked `undeliverable_at` with `last_error`
+  `payload_too_large`, counted in `claude_archive_outbox_undeliverable_total{class}` and skipped. Readiness does
+  not change. A transient refusal never marks a row undeliverable.
+
+## Broker connection and health
+
+- The pump opens its connection on first need, with inbox prefix `_INBOX_claude`, and reuses it. The deployed
+  ACL allows only `_INBOX_claude.>`. A pass with nothing pending makes no network call.
+- It opens a new connection only when the client reports it closed or a pass failed at the broker. It then reads
+  the nkey seed file again, so a rotated seed works without a restart.
+- The publisher is healthy until a pass that needs the broker fails, stays unhealthy through passes that make
+  no network call, and recovers only when a later pass publishes.
+
+## Tombstones
+
+- `ai_archive.subject.tombstoned.v1` goes out only for an explicit provider tombstone or an authorized
+  [privacy deletion](privacy-deletion.md) that removes the last retained evidence of a subject. Its provenance
+  holds nothing sensitive, and a privacy deletion uses reason `user_requested`. Absence from a later export
+  never publishes one.
+- Knowledge must acknowledge it. Until then the stored bytes are published again with the same message id, first
+  after `RATATOSKR__TOMBSTONE__RESEND_AFTER_SECONDS` and then after a doubling delay, up to
+  `RATATOSKR__TOMBSTONE__RESEND_CAP_SECONDS`. This works for any resend count: past the cap, the next one is due
+  exactly one cap later.
+- `knowledge.deletion.acknowledged.v1` that names the event id and its owner ends the resend and records time
+  and outcome, `applied` or `refused`. A refusal is logged at ERROR and counted in
+  `claude_archive_tombstone_refused_total`.
+- An acknowledgement for an unknown id or another owner changes no row and is acknowledged to the broker.
+- A tenant deletion keeps an unacknowledged tombstone and removes an acknowledged one.
+- A silent Knowledge never makes the service unready; two gauges show the backlog, see
+  [service runtime](service-runtime.md).
+
+## Erasing stream copies
+
+- Facts carry private text and stay on the stream after their outbox row is gone. Every path that deletes a
+  published import, conversation, project or Artifact row therefore enqueues
+  `platform.stream_erasure.requested.v1` in the same transaction: row removal, tenant removal, the survivor
+  path and the replacement of an identical row. Edge does the erasing, and only of the named messages.
+- The sequences are read by the statement that deletes the rows. A deletion that meets a row held by the pump
+  waits for its commit and then names the new sequence.
+- There is one command per owner and at most 500 ascending sequences per command. It names the deletion as
+  `privacy_request:<request id>`; a command for a carried copy names
+  `privacy_request:<event id of its row>` instead.
+- Tombstones and operation reports are never listed. A row that was never published adds nothing.
+
+## Analysis link
+
+A Knowledge analysis-completed fact is linked only when archive, owner, typed subject and content digest match a
+revision this service published. The link never replaces evidence and never makes another digest look analysed.
+Planned: the store for these links exists, but the process does not consume the fact yet.
+
+Tests: `crates/claude-archive/tests/events.rs`, `crates/claude-archive/tests/contract_projection.rs`,
+`crates/claude-archive/tests/projection_subjects.rs`, `crates/claude-archive/tests/artifact_identity.rs`,
+`crates/claude-archive/tests/operation_outbox.rs`, `crates/claude-archive/tests/pump_health.rs`,
+`crates/claude-archive/tests/inbox_prefix.rs`, `crates/claude-archive/tests/stream_sequence.rs`,
+`crates/claude-archive/tests/stream_erasure_in_flight.rs`,
+`crates/claude-archive/tests/stream_erasure_request.rs`, `crates/claude-archive/tests/tombstone_ack.rs`,
+`services/claude-archive/tests/tombstone_ack_broker.rs`.
