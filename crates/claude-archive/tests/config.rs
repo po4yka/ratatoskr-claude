@@ -91,7 +91,7 @@ fn malformed_value_names_field_and_hides_value() {
         !rendered.contains(secret_marker),
         "the failure text must never echo the supplied value"
     );
-    assert!(!violation.rule.is_empty());
+    assert_ne!(violation.rule, "");
 }
 
 #[test]

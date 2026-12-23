@@ -780,7 +780,10 @@ mod tests {
         .expect("the report is built");
 
         assert_eq!(report.status, OperationStatus::Succeeded);
-        assert!(report.warnings.is_empty());
+        assert_eq!(
+            report.warnings,
+            [] as [ratatoskr_error_contracts::WarningEnvelope; 0]
+        );
         assert!(report.validate().is_ok());
     }
 

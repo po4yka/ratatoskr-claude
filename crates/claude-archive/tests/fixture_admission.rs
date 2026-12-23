@@ -44,7 +44,7 @@ fn fixture_admission_rejects_raw_private_or_unapproved_candidates()
         FixtureAdmissionStatus::Admitted,
         "{report:?}"
     );
-    assert!(report.findings.is_empty());
+    assert_eq!(report.findings, [] as [String; 0]);
     Ok(())
 }
 

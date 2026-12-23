@@ -8,13 +8,13 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.100"
 license = "BSD-3-Clause"
 repository = "https://github.com/po4yka/ratatoskr-claude"
 
 [workspace.dependencies]
 ratatoskr-claude-archive = { version = "=0.1.0", path = "crates/claude-archive" }
-tokio     = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio     = { version = "1.55.0", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["io-util"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 axum      = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
@@ -34,16 +34,16 @@ tracing   = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["std", "registry", "env-filter", "fmt", "json"] }
 metrics   = "0.25.1"
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
-uuid      = { version = "1.29.3", features = ["v7"] }
+uuid      = { version = "1.30.0", features = ["v7"] }
 serde     = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-thiserror = "2.0.21"
-zip       = { version = "9.9.0", default-features = false, features = ["deflate"] }
-ratatoskr-identifiers = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "a742aed1a60762d87cd07be516c56dd34564e0d2" }
-ratatoskr-ai-archive-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "a742aed1a60762d87cd07be516c56dd34564e0d2" }
-ratatoskr-operation-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "a742aed1a60762d87cd07be516c56dd34564e0d2" }
-ratatoskr-event-envelope = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "a742aed1a60762d87cd07be516c56dd34564e0d2" }
-ratatoskr-error-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "a742aed1a60762d87cd07be516c56dd34564e0d2" }
+thiserror = "2.0.22"
+zip       = { version = "9.10.1", default-features = false, features = ["deflate"] }
+ratatoskr-identifiers = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "f8e3d4d17ef51a0122856d6bd02d486490c984af" }
+ratatoskr-ai-archive-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "f8e3d4d17ef51a0122856d6bd02d486490c984af" }
+ratatoskr-operation-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "f8e3d4d17ef51a0122856d6bd02d486490c984af" }
+ratatoskr-event-envelope = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "f8e3d4d17ef51a0122856d6bd02d486490c984af" }
+ratatoskr-error-contracts = { git = "https://github.com/po4yka/ratatoskr-contracts.git", rev = "f8e3d4d17ef51a0122856d6bd02d486490c984af" }
 
 [workspace.lints.rust]
 unsafe_code                   = "forbid"

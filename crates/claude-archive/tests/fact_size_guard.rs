@@ -182,8 +182,7 @@ async fn a_fact_over_the_event_limit_is_not_enqueued_and_the_import_is_partial()
                 .expect("the payload decodes")
                 .conversation
                 .external_conversation_id
-                .map(|id| id.to_string())
-                .unwrap_or_default()
+                .map_or_default(|id| id.to_string())
         })
         .collect();
     assert!(

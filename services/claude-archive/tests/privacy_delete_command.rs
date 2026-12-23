@@ -293,7 +293,7 @@ fn privacy_delete_execute_requires_confirmation() {
         valid.stdout,
         b"{\"command\":\"privacy-delete\",\"mode\":\"execute\",\"request_id\":\"018f0000-0000-7000-8000-000000000701\",\"status\":\"completed\"}\n"
     );
-    assert!(valid.stderr.is_empty());
+    assert_eq!(valid.stderr, [] as [u8; 0]);
 
     let invalid = [
         vec![

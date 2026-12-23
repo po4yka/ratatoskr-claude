@@ -85,13 +85,12 @@ impl ReportView {
                 warnings: warnings
                     .as_ref()
                     .and_then(serde_json::Value::as_array)
-                    .map(|codes| {
+                    .map_or_default(|codes| {
                         codes
                             .iter()
                             .filter_map(|code| code.as_str().map(str::to_owned))
                             .collect()
-                    })
-                    .unwrap_or_default(),
+                    }),
             },
             None => Self {
                 status: "unknown".to_owned(),

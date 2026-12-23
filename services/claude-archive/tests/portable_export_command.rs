@@ -74,7 +74,7 @@ fn portable_export_command_requires_tenant_and_output() {
         completed_result.stdout,
         b"{\"archive_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"byte_size\":42,\"command\":\"portable-export\",\"status\":\"completed\"}\n"
     );
-    assert!(completed_result.stderr.is_empty());
+    assert_eq!(completed_result.stderr, [] as [u8; 0]);
     assert_one_json_document(&completed_result);
     assert_eq!(
         parsed.into_inner(),

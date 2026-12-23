@@ -37,8 +37,7 @@ impl CarriedCopies {
         let mut merged: BTreeSet<i64> = self
             .entries()
             .get(&event_id)
-            .map(|carried| carried.sequences.clone())
-            .unwrap_or_default();
+            .map_or_default(|carried| carried.sequences.clone());
         merged.insert(sequence);
         merged.into_iter().collect()
     }

@@ -189,8 +189,7 @@ impl Rig {
                     .headers
                     .as_ref()
                     .and_then(|headers| headers.get("Nats-Msg-Id"))
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
+                    .map_or_default(ToString::to_string),
             );
         }
         found
