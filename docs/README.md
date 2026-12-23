@@ -4,7 +4,8 @@
 - `REQUIREMENTS.md` — archive and reconstruction requirements.
 - `DOMAIN.md` — exports, projects, knowledge, graphs, files, Artifacts, and references.
 - `INTERFACES.md` — upload/import/events, BlobStore, Knowledge, and portable export boundaries.
-- `DATA_MODEL.md` — planned `claude_archive` schema.
+- `ENGINEERING_RULES.md` — the detailed rules that `AGENTS.md` points to, by subsystem.
+- `DATA_MODEL.md` — `claude_archive` schema.
 - `THREAT_MODEL.md` — archive, parser, privacy, Artifact, reference, and Compliance risks.
 - `TESTING.md` — fixtures, parser, graph/version, completeness, and security tests.
 - `testing/OWNER_FIXTURE_DISCOVERY.md` — private owner-evidence minimization and golden admission.

@@ -1,6 +1,11 @@
 # Ratatoskr Claude Archive Architecture
 
-> Status: target architecture. This repository is in architecture bootstrap. Claude export schemas and compliance APIs are external contracts and must be handled through versioned adapters and verified fixtures.
+> Status: target architecture. The service exists for a synthetic export schema; the README section
+> Project status says what works today. These lists are the early target and differ from the tree: the
+> crates in section 3, the tables in section 4, the import states in section 9, the portable layout in
+> section 19, the message names in section 21 and the metric names in section 26. For the current names
+> read `schema.sql`, `DATA_MODEL.md` and the README. Claude export schemas and compliance APIs are
+> external contracts and must be handled through versioned adapters and verified fixtures.
 
 ## 1. Purpose
 
@@ -570,7 +575,7 @@ claude.completeness.reported.v1
 claude.portable_export.completed.v1
 ```
 
-Events contain references and bounded metadata rather than private full conversation bodies or file bytes.
+Events reference blobs and records and do not embed a raw export or file bytes. A conversation fact does carry the message text, because Knowledge indexes it, so a deletion also asks Edge to erase the published copies.
 
 ## 22. Persistence and transactions
 
@@ -774,7 +779,7 @@ Legacy Claude captures/imports use `LegacyImport` provenance.
 12. Completeness is evidence-based.
 13. Knowledge indexing does not own archive authority.
 14. Compliance credentials remain adapter-local.
-15. Events contain references, not private conversation bodies.
+15. Events never contain a raw export or file bytes. Conversation text travels only in the contract's conversation facts.
 16. Delivery is at-least-once and handlers are idempotent.
 17. Portable exports are local recovery formats, not claimed provider imports.
 

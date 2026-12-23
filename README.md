@@ -2,7 +2,7 @@
 
 `ratatoskr-claude` is the Claude archive bounded context for Ratatoskr. It preserves official Claude exports and supported Compliance data as immutable evidence, normalizes projects, project knowledge, conversation graphs, files, and Artifacts, and publishes searchable local projections without relying on a live Claude browser session.
 
-> **Status:** implementation plan items 1–6 are complete: a Rust service runs locally against PostgreSQL with typed strict configuration, structured telemetry, operator health routes (`/health/live`, `/health/ready`, `/metrics`, `/version`), typed errors, a content-addressed BlobStore adapter with capped streaming ingest, and the first-version `claude_archive` schema applied at startup. Authenticated tenant-scoped archive receipt exists: claims are verified before storage, archives are hashed and counted while streaming under a configured byte cap, raw bytes land write-once behind fleet-shaped `BlobRef`s, re-delivered digests report an explicit duplicate outcome, and every accepted receipt starts a durable, crash-resumable import run. Plan item 3 adds bounded, non-executing ZIP inspection, bounded direct extraction to content-addressed BlobRefs with raw-digest provenance, active-media quarantine, and a versioned exact-match parser-declaration registry. Plan item 4 adds one exact consumer-export parser for the documented synthetic schema: it maps projects, conversations, messages, ordered text/Markdown parts, and Artifacts; stamps records with parser provenance; retains unknown fields and content variants as inert JSON evidence; and has committed deterministic golden tests. Plan item 5 promotes project instructions to first-class records, maps synthetic Project Knowledge references, classifies available bytes as verified or quarantined BlobRef evidence, and emits deterministic per-archive and cumulative completeness reports. Plan item 6 reconciles immutable Artifact-version chains across repeated exports, retains verified version payloads as BlobRefs, and produces a deterministic safe Artifact representation. Compatibility with a real Claude export remains unverified until the owner supplies a minimized protected fixture. Compliance adapters, events, and complete project-export writing described below are still planned.
+> **Status:** implemented and tested against synthetic fixtures: a Rust service runs locally against PostgreSQL with typed strict configuration, structured telemetry, operator health routes (`/health/live`, `/health/ready`, `/metrics`, `/version`), typed errors, a content-addressed BlobStore adapter with capped streaming ingest, and the first-version `claude_archive` schema applied at startup. Authenticated tenant-scoped archive receipt exists: claims are verified before storage, archives are hashed and counted while streaming under a configured byte cap, raw bytes land write-once behind fleet-shaped `BlobRef`s, re-delivered digests report an explicit duplicate outcome, and every accepted receipt starts a durable, crash-resumable import run. Plan item 3 adds bounded, non-executing ZIP inspection, bounded direct extraction to content-addressed BlobRefs with raw-digest provenance, active-media quarantine, and a versioned exact-match parser-declaration registry. Plan item 4 adds one exact consumer-export parser for the documented synthetic schema: it maps projects, conversations, messages, ordered text/Markdown parts, and Artifacts; stamps records with parser provenance; retains unknown fields and content variants as inert JSON evidence; and has committed deterministic golden tests. Plan item 5 promotes project instructions to first-class records, maps synthetic Project Knowledge references, classifies available bytes as verified or quarantined BlobRef evidence, and emits deterministic per-archive and cumulative completeness reports. Plan item 6 reconciles immutable Artifact-version chains across repeated exports, retains verified version payloads as BlobRefs, and produces a deterministic safe Artifact representation. Compatibility with a real Claude export remains unverified until the owner supplies a minimized protected fixture. The service also publishes `ai_archive.*` facts, reparses, exports, and deletes with tombstones. Compliance adapters and a complete project export are still planned; the Project status section below holds the full list.
 
 > [!IMPORTANT]
 > **Ratatoskr is in development.** No database holds data that has to survive a schema change.
@@ -10,8 +10,8 @@
 >
 > - the API and the database keep their first version. There is no `v2` and no later major
 >   version.
-> - the database has no migrations. No schema exists yet. The first persistence change creates one
->   schema definition, and later schema changes edit it in place.
+> - the database has no migrations. `schema.sql` is the one schema definition, and a schema change
+>   edits it in place.
 >
 > Only the repository owner changes this status.
 
@@ -39,7 +39,7 @@ It does not call Claude models, store Claude passwords or cookies, automate the 
 ## Acquisition modes
 
 ```rust
-pub enum ClaudeAcquisition {
+pub enum AcquisitionMode {
     ConsumerExport,
     OrganizationExport,
     ComplianceApi,
@@ -64,7 +64,7 @@ The service preserves what the export contains and reports what it cannot prove.
 
 ### Team and Enterprise
 
-Organization exports and a configured Enterprise Compliance API may provide broader coverage, including chats, uploaded files, projects, and activity data. The connector records actual granted capabilities and observed fields rather than assuming all workspace plans expose the same surface.
+No adapter exists yet for either source. Organization exports and a configured Enterprise Compliance API may provide broader coverage, including chats, uploaded files, projects, and activity data. The connector records actual granted capabilities and observed fields rather than assuming all workspace plans expose the same surface.
 
 Continuous Compliance ingestion and periodic full exports are complementary: incremental events reduce archive latency, while snapshots reconcile structure and assets.
 
@@ -73,42 +73,16 @@ Continuous Compliance ingestion and periodic full exports are complementary: inc
 Every provider archive is stored before normalization:
 
 ```text
-/raw/claude/YYYY/MM/<sha256>.zip
+<blob root>/sha256/<first 2 hex digits>/<remaining 62 hex digits>
 ```
 
 The immutable archive, acquisition method, detected schema, parser version, warnings, and normalized record set form one provider snapshot. Parser upgrades replay existing raw evidence instead of requiring another export.
 
-## Planned data model
+## Data model
 
-The service will own a `claude_archive.*` PostgreSQL schema when persistence is implemented:
+The service owns the `claude_archive` PostgreSQL schema and creates it from `schema.sql` at startup. That file is the only definition of the tables; `docs/DATA_MODEL.md` groups them by purpose. No table for Compliance cursors exists, because no Compliance adapter exists.
 
-```text
-claude_accounts
-claude_workspaces
-claude_exports
-claude_import_runs
-claude_projects
-claude_project_revisions
-claude_project_sources
-claude_project_knowledge
-claude_conversations
-claude_conversation_revisions
-claude_messages
-claude_message_revisions
-claude_content_parts
-claude_attachments
-claude_artifacts
-claude_artifact_revisions
-claude_memberships
-claude_raw_records
-claude_completeness_reports
-claude_compliance_cursors
-claude_tombstones
-outbox_events
-inbox_events
-```
-
-Archives, files, Artifact payloads, raw JSON, project knowledge, and portable exports live in the content-addressed BlobStore.
+Archives, files, Artifact payloads and project knowledge bytes use the content-addressed BlobStore, and a row refers to them by blob reference.
 
 ## Projects and project knowledge
 
@@ -191,8 +165,7 @@ contains normalized JSON for each Artifact and version, including provenance, or
 provider records, BlobRef availability, unknown fields, predecessor evidence, and rendering status. Only verified `text/plain` and
 `text/markdown` Artifact payloads get inert `.txt` or `.md` derivatives. HTML, code, canvas,
 images, malformed bytes, unverified payloads, and unknown Artifact types are not rendered; their
-normalized JSON reports an explicit `unrenderable` reason instead. The full atomic project-export
-writer remains plan item 9.
+normalized JSON reports an explicit `unrenderable` reason instead.
 
 ## Content parts
 
@@ -223,7 +196,7 @@ pub enum ContentPart {
 5. Detect Claude export schema
 6. Stream accepted entries directly into quarantined or candidate BlobRefs under cumulative limits
 7. Preserve manifests and raw records
-8. Parse through staging tables
+8. Parse with the selected versioned parser
 9. Validate project, conversation, file, and Artifact relationships
 10. Store attachments by content hash
 11. Reconcile immutable revisions
@@ -279,7 +252,7 @@ Unknown record variants:            5
 Completeness: ASSETS_PARTIAL
 ```
 
-Planned statuses:
+`schema.sql` allows these six statuses:
 
 ```rust
 pub enum ExportCompleteness {
@@ -296,7 +269,7 @@ pub enum ExportCompleteness {
 
 ## Compliance API mode
 
-A configured Enterprise adapter may:
+This mode is planned; no adapter exists. A configured Enterprise adapter may:
 
 - maintain durable cursors;
 - fetch chats, projects, files, and activity records available to the organization;
@@ -310,22 +283,18 @@ Compliance credentials remain inside this service. Incremental ingestion never d
 
 ## Portable local representation
 
-A normalized project can be exported independently of Ratatoskr:
+The `portable-export` command writes one deterministic ZIP for an account, with optional project and time filters:
 
 ```text
-project-name/
-├── project.json
-├── README.md
-├── instructions.md
-├── conversations/
-│   ├── chat-001.md
-│   ├── chat-001.json
-│   └── ...
-├── knowledge/
-├── artifacts/
-├── attachments/
-└── manifest.json
+projects/<id>.json, projects/<id>.md
+knowledge/<id>.json
+conversations/<id>.json, conversations/<id>.md
+artifacts/<id>.json, artifacts/<id>.md
+assets/<id>
+manifest.json
 ```
+
+The export is not complete yet. A project member holds the identifier and title, not the description or instructions. A conversation member holds the message graph (identifier, role, parent), not the message text, and it carries no project, so a project filter selects no conversation. The raw archive stays the recovery source.
 
 This representation supplements, but never replaces, the immutable provider archive.
 
@@ -344,24 +313,9 @@ Knowledge cannot mutate the source archive and never receives Claude credentials
 
 ## Commands and events
 
-Expected contracts include:
+The service publishes the nine `evt.` subjects and the one `cmd.` subject that `deploy/nats/identity.conf` allows: the operation report, the eight `ai_archive.*` facts and `platform.stream_erasure.requested.v1`. It consumes `knowledge.deletion.acknowledged.v1`. An import starts from the Platform receipt, not from a bus command, and no Compliance command or event exists.
 
-```text
-claude.export.ingest_requested.v1
-claude.export.ingested.v1
-claude.export.partial.v1
-claude.project.upserted.v1
-claude.conversation.upserted.v1
-claude.artifact.upserted.v1
-claude.asset.stored.v1
-claude.snapshot.completed.v1
-claude.compliance.sync_requested.v1
-claude.compliance.cursor_advanced.v1
-ai_archive.project.changed.v1
-ai_archive.conversation.changed.v1
-```
-
-Archive hashes and provider identities make import replay idempotent. Compliance events converge on the same immutable source and revision records.
+Archive hashes and provider identities make import replay idempotent.
 
 ## Security and privacy invariants
 
@@ -378,22 +332,17 @@ Archive hashes and provider identities make import replay idempotent. Compliance
 
 ## Observability
 
-Core metrics include:
+The operator listener exports these metrics:
 
 ```text
-claude_export_import_duration
-claude_export_bytes
-claude_projects_imported
-claude_conversations_imported
-claude_messages_imported
-claude_knowledge_items_imported
-claude_artifacts_imported
-claude_missing_assets
-claude_unknown_record_variants
-claude_completeness_status
-claude_compliance_cursor_age
-claude_snapshot_age
+claude_archive_outbox_mark_lost_total
+claude_archive_outbox_undeliverable_total
+claude_archive_tombstone_refused_total
+claude_archive_unacknowledged_tombstones
+claude_archive_oldest_unacknowledged_tombstone_age_seconds
 ```
+
+Counts of projects, conversations, messages, knowledge entries, Artifacts, missing assets and unknown variants are in the persisted completeness report, not in a metric.
 
 Every import records acquisition method, archive hash, detected schema, parser version, counts, warnings, completeness, and operation correlation.
 
@@ -423,11 +372,11 @@ Every import records acquisition method, archive hash, detected schema, parser v
 
 ## Workspace integration
 
-`ratatoskr-workspace` pins this repository as `repos/ai-archive/claude` beside the rest of the fleet and checks the pinned snapshot with its harness: the receipt and operator ports of `deploy/systemd/claude.conf.example` (8097 and 9086) against the Edge upstream table, and the `CLAUDE` stanza of Platform's `deploy/nats/ratatoskr.conf` against the identity table. `deploy/nats/identity.conf` is this repository's byte-equal copy of that stanza, which its own authorized-broker tests run against: it holds the three publish allows of the Edge-provisioned durable `ratatoskr_claude_deletion_acks` and the command allow `cmd.platform.stream_erasure.requested.v1`, and no stream-management permission. The `export-agent-product` integration profile builds this service behind Platform's Edge and uploads a synthetic Claude archive to it under the deployed NATS ACL. A native smoke of the whole receipt flow across services has not been run against this revision. Real exports remain private test data; public CI uses synthetic archives and redacted structural fixtures.
+`ratatoskr-workspace` pins this repository as `repos/ai-archive/claude` beside the rest of the fleet and checks the pinned snapshot with its harness: the receipt and operator ports of `deploy/systemd/claude.conf.example` (8097 and 9086) against the Edge upstream table, and the `CLAUDE` stanza of Platform's `deploy/nats/ratatoskr.conf` against the identity table. `deploy/nats/identity.conf` is this repository's byte-equal copy of that stanza, which its own authorized-broker tests run against: it holds the three publish allows of the Edge-provisioned durable `ratatoskr_claude_deletion_acks` and the command allow `cmd.platform.stream_erasure.requested.v1`, and no stream-management permission. The native flows of `ratatoskr-workspace` (`integration/native/README.md`) run this service against the real Edge and Platform binaries with synthetic archives: F1 covers the upload and F6 the privacy deletion. That file records each run and the revisions it used. The composed `export-agent-product` profile also builds this service, but `integration/evidence/XPA-020.md` records no run of it. Real exports remain private test data; public CI uses synthetic archives and redacted structural fixtures.
 
 ## Project status
 
-Implemented, and verified against the synthetic export schema `claude-export-2026-08-synthetic` only: configuration, telemetry, operator health, the content-addressed blob store and the owned `claude_archive` schema (`schema.sql` is the single editable definition of that first version); the Platform archive receipt with capped streaming hashing, write-once raw storage and explicit duplicate outcomes; the durable import-run state machine; bounded non-executing ZIP inspection and the exact-match parser registry; the consumer-export parser for projects, conversations, messages, Project Knowledge files and Artifacts with version chains, with the import ingesting each knowledge file so that verified bytes are kept as blobs and an archive whose files verify imports complete; completeness reports; the `ai_archive.*` facts and operation reports, published from a transactional outbox by one JetStream pump; reparse and parser migration; privacy deletion with tombstones; and a deterministic portable export. The operator commands are `check-config`, `reparse`, `parser-migrate`, `portable-export` and `privacy-delete`. Not implemented: validation against a real Claude export (a protected fixture is a required follow-up, so no compatibility with a current provider export is claimed), schema detection beyond the declared synthetic identifier, the Enterprise organization-export and Compliance API adapters (the acquisition modes exist, no adapter does), and a complete project-export writer. `DEVELOPMENT.md` records the exact local and CI gate commands.
+Implemented, and verified against the synthetic export schema `claude-export-2026-08-synthetic` only: configuration, telemetry, operator health, the content-addressed blob store and the owned `claude_archive` schema (`schema.sql` is the single editable definition of that first version); the Platform archive receipt with capped streaming hashing, write-once raw storage and explicit duplicate outcomes; the durable import-run state machine; bounded non-executing ZIP inspection and the exact-match parser registry; the consumer-export parser for projects, conversations, messages, Project Knowledge files and Artifacts with version chains, with the import ingesting each knowledge file so that verified bytes are kept as blobs and an archive whose files verify imports complete; completeness reports; the `ai_archive.*` facts and operation reports, published from a transactional outbox by one JetStream pump; reparse and parser migration; privacy deletion with tombstones; and a deterministic portable export. The operator commands are `check-config`, `reparse`, `parser-migrate`, `portable-export`, `privacy-delete` and `fixture-admit`. Not implemented: validation against a real Claude export (a protected fixture is a required follow-up, so no compatibility with a current provider export is claimed), schema detection beyond the declared synthetic identifier, the Enterprise organization-export and Compliance API adapters (the acquisition modes exist, no adapter does), and a complete project export (see Portable local representation). `DEVELOPMENT.md` records the exact local and CI gate commands.
 
 ### Platform receipt, archive facts and privacy deletion
 

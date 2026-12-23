@@ -4,15 +4,16 @@ Synthetic fixtures cover personal/org exports, projects/instructions, Project Kn
 
 Required tests:
 
-- Hash/idempotent intake, crash recovery, archive path/count/size/decompression/MIME limits.
-- Schema detection/parser version and unknown preservation.
-- Project/knowledge/conversation graph and Artifact version reconciliation.
+- Hash/idempotent intake, import-state idempotency, crash recovery, archive path/symlink/count/size/decompression/MIME limits.
+- Personal and organization schema detection, parser version and unknown preservation.
+- Project/instruction/knowledge/conversation graph (branches, edits, cycles, orphans, duplicates) and Artifact version reconciliation with content hashes.
+- Heterogeneous content parts, asset hashing and missing references.
 - External reference local-backed-up truthfulness.
 - Completeness and missing/access/deletion semantics.
-- Deterministic portable export and safe paths/viewers.
+- Deterministic portable export, manifest, collisions and safe paths/viewers.
 - Privacy deletion, authorization, schema initialization, outbox/inbox, redacted telemetry.
-- Optional Compliance cursor/redelivery/auth with fakes.
-- Planned workspace Export Agent -> Claude -> Knowledge flow.
+- Compliance cursor/redelivery/organization-isolation/auth with fakes, when an adapter exists.
+- Workspace flows F1 and F6 (`integration/native` in `ratatoskr-workspace`) for the upload through Edge and the privacy deletion.
 
 No real personal export is committed; sanitized owner fixtures need explicit review. The complete
 owner-only discovery, minimization, review, admission, golden, and source-disposition process is in

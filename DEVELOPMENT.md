@@ -1,8 +1,8 @@
 # Developing Ratatoskr Claude Archive
 
-Status: Accepted (implementation plan items 1–6 and 8 complete). Last reviewed: 2026-10-11.
+Status: Implemented for the synthetic export schema. Last reviewed: 2026-12-23.
 
-The service receives, imports, publishes, reparses, exports and deletes archives, verified against the synthetic export schema `claude-export-2026-08-synthetic` only: typed strict configuration, structured telemetry, operator health routes, typed errors, a content-addressed BlobStore adapter with capped streaming ingest, and the first-version `claude_archive` schema applied at startup. The Platform receipt authenticates by the configured user mapping (creating the archive account on first use), hashes and counts the stream under `RATATOSKR__LIMITS__MAX_ARCHIVE_BYTES`, lands raw bytes write-once, reports a re-delivered digest as an explicit duplicate, and starts a durable crash-resumable import run driven by guarded state transitions. The import inspects the container with bounded, non-executing ZIP checks, extracts directly to the BlobStore with raw-digest provenance, quarantines active media conservatively, selects an exact-match versioned parser, and runs the first consumer-export parser (projects, conversations, messages, ordered text and Markdown parts, parser stamps, inert unknown evidence, first-class Artifacts with immutable version chains, and Project Knowledge files, whose supplied bytes the import ingests and verifies) covered by committed golden tests. Artifact bytes render only as verified `text/plain` and `text/markdown`; every other Artifact type stays normalized JSON evidence with an explicit `unrenderable` reason. Completed imports and reparses publish the `ai_archive.*` facts and the operation report through one JetStream pump; the operator commands are `check-config`, `reparse`, `parser-migrate`, `portable-export` and `privacy-delete`. Real-export validation remains a required protected-fixture follow-up; schema detection beyond the declared synthetic identifier, the Enterprise organization-export and Compliance API adapters, and a complete project-export writer are not implemented.
+The service receives, imports, publishes, reparses, exports and deletes archives, verified against the synthetic export schema `claude-export-2026-08-synthetic` only: typed strict configuration, structured telemetry, operator health routes, typed errors, a content-addressed BlobStore adapter with capped streaming ingest, and the first-version `claude_archive` schema applied at startup. The Platform receipt authenticates by the configured user mapping (creating the archive account on first use), hashes and counts the stream under `RATATOSKR__LIMITS__MAX_ARCHIVE_BYTES`, lands raw bytes write-once, reports a re-delivered digest as an explicit duplicate, and starts a durable crash-resumable import run driven by guarded state transitions. The import inspects the container with bounded, non-executing ZIP checks, extracts directly to the BlobStore with raw-digest provenance, quarantines active media conservatively, selects an exact-match versioned parser, and runs the first consumer-export parser (projects, conversations, messages, ordered text and Markdown parts, parser stamps, inert unknown evidence, first-class Artifacts with immutable version chains, and Project Knowledge files, whose supplied bytes the import ingests and verifies) covered by committed golden tests. Artifact bytes render only as verified `text/plain` and `text/markdown`; every other Artifact type stays normalized JSON evidence with an explicit `unrenderable` reason. Completed imports and reparses publish the `ai_archive.*` facts and the operation report through one JetStream pump; the operator commands are `check-config`, `reparse`, `parser-migrate`, `portable-export`, `privacy-delete` and `fixture-admit`. Real-export validation remains a required protected-fixture follow-up; schema detection beyond the declared synthetic identifier, the Enterprise organization-export and Compliance API adapters, and a complete project-export writer are not implemented.
 
 ## Facts and deletion
 
@@ -162,17 +162,18 @@ An Artifact is identified by its account, its scope (message, conversation, proj
 provider id, each backed by a unique index, so a later export of the same account observes the existing row.
 The same provider id in a different scope is a different Artifact.
 
-## Privacy deletion refusal and correlation
+## Privacy deletion owner and correlation
 
-Deletion needs the Platform owner of the archive to write its tombstones, and the owner exists only in
-`RATATOSKR__RECEIPT__PLATFORM_ACCOUNTS`. A deletion of an account that has a raw archive but no mapping is
-therefore refused at planning with `conflict`, and nothing is deleted: an account that was mapped when it was
-imported and has lost its mapping since holds facts Knowledge still serves, and deleting its rows without a
-tombstone would leave that data there. The remedy is to restore the mapping and plan again. The operator
-records `privacy-delete:<request id>` as the request correlation id and every tombstone envelope carries
-exactly that; the correlation id is free text in the request row, so a request recorded under a value that
-is not a namespaced reference is correlated to `privacy_request:<request id>` instead and execution never
-stalls on a label.
+A deletion takes the owner of each tombstone from the ledger `claude_archive.announced_subjects`, never
+from `RATATOSKR__RECEIPT__PLATFORM_ACCOUNTS`. A mapping that was removed or changed since the import
+therefore changes nothing: the tombstone still names the user the subject was announced to. An account
+that never announced a subject is deleted without a tombstone. Planning answers `conflict` only when a
+request key is used again with a different scope or correlation.
+
+The operator records `privacy-delete:<request id>` as the request correlation id and every tombstone
+envelope carries exactly that. The correlation id is free text in the request row, so a request recorded
+under a value that is not a namespaced reference is correlated to `privacy_request:<request id>` instead
+and execution never stalls on a label.
 
 ## Workflow
 

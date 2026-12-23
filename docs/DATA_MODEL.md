@@ -1,16 +1,20 @@
 # Claude archive data model
 
-## Planned owned schema: `claude_archive.*`
+## Owned schema: `claude_archive.*`
 
-- `accounts`, organizations/workspaces, acquisition connections, optional encrypted Compliance credentials.
-- `exports`, raw hash/blob, acquisition, schema/parser, import/completeness metadata.
-- import runs, warnings, staged/unknown records.
-- `projects`, revisions, instructions, visibility/collaboration observations.
-- `project_knowledge`, source revisions, files/text/blob references.
-- conversations, branches, messages/revisions/content parts.
-- `artifacts`, Artifact versions, relations, files/assets.
-- external references with provider/url/observed metadata/local-backed-up status.
-- snapshot/access states, portable exports, outbox/inbox.
+`schema.sql` is the definition. Its tables, by purpose:
+
+- identity and intake: `accounts`, `organizations`, `exports`, `import_runs`,
+  `platform_operation_imports`;
+- the archive: `projects`, `project_sources`, `conversations`, `messages`, `message_relations`,
+  `content_parts`, `artifacts`, `artifact_versions`, `assets`, `external_references`;
+- evidence and history: `revisions`, `export_observations`, `entity_versions`, `extracted_artifacts`,
+  `completeness_reports`, `backup_status_audits`, `tombstones`;
+- delivery: `outbox_events`, `announced_subjects`, `knowledge_analysis_links`, `inbox_events`;
+- operator work: `portable_exports`, `privacy_deletion_requests`, `privacy_deletion_items`,
+  `privacy_deletion_audits`, `reparse_runs`, `parser_migration_reports`.
+
+A Compliance adapter would add its cursors and encrypted credentials. No such table exists today.
 
 ## Constraints
 

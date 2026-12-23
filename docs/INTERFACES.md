@@ -10,11 +10,11 @@ Export/import/completeness, project/knowledge/conversation/Artifact/file/referen
 
 ## Internal boundaries
 
-- `ArchiveInspector`: streaming hash, inventory, limits, acquisition/schema detection.
+- `ArchiveInspector` and `ArchiveExtractor`: inventory, limits, extraction into the BlobStore, structure signals.
 - `ParserRegistry`: acquisition/schema -> versioned parser.
-- `Reconciler`: stable identities, graph/revision/version relationships and snapshot evidence.
-- `ReferenceResolver`: records local-backed-up status; delegates GitHub/Drive ownership elsewhere.
-- `PortableExporter`: deterministic manifest, JSON/Markdown/files/Artifacts.
-- optional Compliance adapter with independent auth/cursor policy.
+- `ArtifactReconciler`: immutable Artifact-version chains across exports.
+- `external_reference` module: local-backed-up status of Claude projects, conversations and Artifacts. A resolver for GitHub and Drive sources is planned; their owning services keep the content.
+- `PortableArchiveExporter`: deterministic manifest, JSON/Markdown/files/Artifacts.
+- planned Compliance adapter with independent auth/cursor policy.
 
 Errors distinguish archive/limits/schema/parser/relation/asset/reference/completeness/storage/privacy/Compliance failures without exposing content.
