@@ -226,23 +226,71 @@ async fn a_cancel_that_overtakes_the_receipt_still_stops_the_import() {
     assert_eq!(reports, ["cancelled"]);
 }
 
-#[tokio::test]
-async fn a_running_import_stops_at_the_next_conversation_and_leaves_nothing() {
-    let setup = Setup::new("cancel-running").await;
-    // The second conversation waits for a lock of this test. The sequence counts the attempts,
-    // because a rollback does not take it back.
-    for statement in [
-        "create sequence claude_archive.stored_conversations",
-        "create function claude_archive.hold_second() returns trigger language plpgsql as $$
-         begin
-           if nextval('claude_archive.stored_conversations') = 2 then
-             perform pg_advisory_xact_lock(4711);
-           end if;
-           return new;
-         end $$",
-        "create trigger hold_second before insert on claude_archive.conversations
-         for each row execute function claude_archive.hold_second()",
-    ] {
+/// Holds an import inside its second conversation.
+const IN_THE_SECOND_CONVERSATION: [&str; 3] = [
+    "create sequence claude_archive.held_rows",
+    "create function claude_archive.hold_row() returns trigger language plpgsql as $$
+     begin
+       if nextval('claude_archive.held_rows') = 2 then
+         perform pg_advisory_xact_lock(4711);
+       end if;
+       return new;
+     end $$",
+    "create trigger hold_row before insert on claude_archive.conversations
+     for each row execute function claude_archive.hold_row()",
+];
+/// Holds an import after its last record.
+const AFTER_THE_LAST_RECORD: [&str; 3] = [
+    "create sequence claude_archive.held_rows",
+    "create function claude_archive.hold_row() returns trigger language plpgsql as $$
+     begin
+       perform nextval('claude_archive.held_rows');
+       perform pg_advisory_xact_lock(4711);
+       return new;
+     end $$",
+    "create trigger hold_row before insert on claude_archive.completeness_reports
+     for each row execute function claude_archive.hold_row()",
+];
+
+/// The synthetic export with one Artifact.
+fn synthetic_export() -> Vec<u8> {
+    let artifact = json!([{
+        "id": "react-component",
+        "project_id": "project-garden",
+        "conversation_id": "conversation-roses",
+        "message_id": "message-assistant-1",
+        "type": "react",
+        "title": "Garden sketch",
+        "versions": versions()
+    }]);
+    zip("cancel", artifact, false)
+}
+
+/// What was left of an import that was cancelled while it was held.
+struct Stopped {
+    /// Whether the import was in the held place when the cancel came.
+    held: bool,
+    /// Whether the bytes that the import stores were there at that moment, and at the end.
+    bytes: (bool, bool),
+    requested: CancelOutcome,
+    states: Vec<String>,
+    reports: Vec<String>,
+    rows: i64,
+    /// The rows that reached the held place. A rollback does not take the count back.
+    reached: i64,
+    raw: bool,
+}
+
+/// Imports `archive`, cancels it at the place where `trigger` stops it, and lets it go on. `digest`
+/// names bytes that the import stores.
+async fn cancel_while_held(
+    label: &str,
+    archive: &[u8],
+    digest: &str,
+    trigger: [&'static str; 3],
+) -> Stopped {
+    let setup = Setup::new(label).await;
+    for statement in trigger {
         sqlx::query(statement)
             .execute(setup.db.database.pool())
             .await
@@ -259,26 +307,27 @@ async fn a_running_import_stops_at_the_next_conversation_and_leaves_nothing() {
         .execute(&mut *pause)
         .await
         .expect("the pause is held");
-    let operation = setup.receive(&export()).await;
+    let operation = setup.receive(archive).await;
     let import = tokio::spawn({
         let worker = Arc::clone(&setup.worker);
         async move { worker.process_pending_once().await }
     });
-    let mut waiting = 0;
+    let mut held = false;
     for _ in 0..100 {
-        waiting = setup
+        held = setup
             .count(
                 "select count(*) from pg_locks l join pg_database d on d.oid = l.database
                  where l.locktype = 'advisory' and not l.granted and l.objid = 4711
                    and d.datname = current_database()",
             )
-            .await;
-        if waiting > 0 {
+            .await
+            > 0;
+        if held {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let clay = setup.store.locate(&sha256_hex(b"Clay")).is_ok();
+    let before = setup.store.locate(digest).is_ok();
     let requested = setup.cancel(operation).await;
     sqlx::query("select pg_advisory_unlock(4711)")
         .execute(&mut *pause)
@@ -286,27 +335,75 @@ async fn a_running_import_stops_at_the_next_conversation_and_leaves_nothing() {
         .expect("the pause ends");
     drop(pause);
     let passed = import.await.expect("the import task ends");
-    setup.drain().await;
-    let states = setup.states().await;
-    let reports = setup.reports(operation).await;
-    let rows = setup.count(ROWS).await;
-    let stored = setup
-        .count("select last_value from claude_archive.stored_conversations")
-        .await;
-    let clay_after = setup.store.locate(&sha256_hex(b"Clay")).is_ok();
-    let raw = setup.store.locate(&sha256_hex(export())).is_ok();
-    setup.finish().await;
-
-    assert_eq!(waiting, 1, "the import is inside the second conversation");
-    assert!(clay, "the document of the project was already stored");
-    assert_eq!(requested, CancelOutcome::Recorded);
     assert!(matches!(passed, Ok(1)), "{passed:?}");
-    assert_eq!(states, ["cancelled"]);
-    assert_eq!(reports, ["cancelled"]);
-    assert_eq!(stored, 2, "the third conversation was never tried");
-    assert_eq!(rows, 0);
-    assert!(!clay_after, "bytes that no row names are erased");
-    assert!(raw, "the raw archive stays");
+    setup.drain().await;
+    let stopped = Stopped {
+        held,
+        bytes: (before, setup.store.locate(digest).is_ok()),
+        requested,
+        states: setup.states().await,
+        reports: setup.reports(operation).await,
+        rows: setup.count(ROWS).await,
+        reached: setup
+            .count("select last_value from claude_archive.held_rows")
+            .await,
+        raw: setup.store.locate(&sha256_hex(archive)).is_ok(),
+    };
+    setup.finish().await;
+    stopped
+}
+
+impl Stopped {
+    fn assert_nothing_is_left(&self) {
+        assert!(self.held, "the import reached the held place");
+        assert_eq!(self.requested, CancelOutcome::Recorded);
+        assert_eq!(self.states, ["cancelled"]);
+        assert_eq!(self.reports, ["cancelled"]);
+        assert_eq!(self.rows, 0);
+        assert_eq!(
+            self.bytes,
+            (true, false),
+            "bytes that no row names are erased"
+        );
+        assert!(self.raw, "the raw archive stays");
+    }
+}
+
+#[tokio::test]
+async fn a_running_import_stops_at_the_next_conversation_and_leaves_nothing() {
+    let stopped = cancel_while_held(
+        "cancel-running",
+        &export(),
+        &sha256_hex(b"Clay"),
+        IN_THE_SECOND_CONVERSATION,
+    )
+    .await;
+    stopped.assert_nothing_is_left();
+    assert_eq!(stopped.reached, 2, "the third conversation was never tried");
+}
+
+#[tokio::test]
+async fn a_cancel_after_the_last_record_still_stops_the_import() {
+    let stopped = cancel_while_held(
+        "cancel-last",
+        &export(),
+        &sha256_hex(b"Clay"),
+        AFTER_THE_LAST_RECORD,
+    )
+    .await;
+    stopped.assert_nothing_is_left();
+}
+
+#[tokio::test]
+async fn a_running_import_of_the_synthetic_export_stops_before_it_commits() {
+    let stopped = cancel_while_held(
+        "cancel-synthetic-running",
+        &synthetic_export(),
+        &sha256_hex(b"# Garden\n"),
+        AFTER_THE_LAST_RECORD,
+    )
+    .await;
+    stopped.assert_nothing_is_left();
 }
 
 #[tokio::test]
@@ -390,7 +487,7 @@ async fn the_same_archive_can_be_sent_again_after_a_cancel() {
 #[tokio::test]
 async fn an_import_of_the_synthetic_export_obeys_as_well() {
     let setup = Setup::new("cancel-synthetic").await;
-    let operation = setup.receive(&zip("cancel", versions(), false)).await;
+    let operation = setup.receive(&synthetic_export()).await;
     setup.cancel(operation).await;
     setup.drain().await;
     let states = setup.states().await;

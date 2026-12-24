@@ -21,8 +21,8 @@ use crate::{
 };
 pub(crate) use report::report_cancelled;
 use report::{
-    completeness_status, enqueue_reports, enqueue_reports_in, load_summary, mark_permanent_failure,
-    report_failed_operations, summary_from,
+    ImportSummary, completeness_status, enqueue_reports, load_summary, lock_unreported,
+    mark_permanent_failure, report_failed_operations, report_operations, summary_from,
 };
 
 /// What an import needs its parser to read.
@@ -155,7 +155,7 @@ impl InitialImportWorker {
         }
         if matches!(state.as_str(), "completed" | "partial") {
             let summary = load_summary(&self.pool, run_id).await?;
-            enqueue_reports(&self.pool, run_id, export_id, archive_id, summary).await?;
+            enqueue_reports(&self.pool, run_id, archive_id, summary).await?;
             return Ok(1);
         }
         claim_attempt(&self.pool, run_id).await?;
@@ -402,16 +402,13 @@ impl InitialImportWorker {
         }
         .publish(&mut tx)
         .await?;
-        enqueue_reports_in(
-            &mut tx,
-            run_id,
-            prepared.plan.export_id,
-            archive_id,
-            summary.with_omitted(omitted),
-        )
-        .await?;
         if self
-            .commit_or_stop(tx, run_id, prepared.plan.tenant_id)
+            .commit_or_stop(
+                tx,
+                run_id,
+                (prepared.plan.tenant_id, archive_id),
+                summary.with_omitted(omitted),
+            )
             .await?
         {
             let mut stored: std::collections::BTreeSet<String> =
@@ -427,19 +424,25 @@ impl InitialImportWorker {
 }
 
 impl InitialImportWorker {
-    /// Commits a finished import, or rolls it back when its last operation was cancelled meanwhile.
+    /// Reports and commits a finished import, or rolls it back when its last operation was cancelled
+    /// meanwhile. Returns whether it was rolled back.
     ///
-    /// Returns whether it was rolled back.
+    /// The operations are locked before the check. A cancel that comes later waits for that lock
+    /// and then finds its operation reported, so none is lost between the check and the commit.
     async fn commit_or_stop(
         &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
         run_id: Uuid,
-        account_id: Uuid,
+        (account_id, archive_id): (Uuid, Uuid),
+        summary: ImportSummary,
     ) -> Result<bool, ReparseError> {
+        let operations = lock_unreported(&mut tx, run_id).await?;
+        // The reports mark the operations, and the check reads only unmarked ones.
         if self.is_abandoned(&mut tx, run_id, account_id).await? {
             tx.rollback().await?;
             return Ok(true);
         }
+        report_operations(&mut tx, &operations, archive_id, summary).await?;
         tx.commit().await?;
         Ok(false)
     }

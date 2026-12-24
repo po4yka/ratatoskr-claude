@@ -7,7 +7,7 @@
 use sqlx::{Acquire as _, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::report::{completeness_status, enqueue_reports_in, summary_from};
+use super::report::{completeness_status, summary_from};
 use super::{ImportFailure, InitialImportInput, InitialImportWorker, is_permanent_import_error};
 use crate::claude_export::reader::{ExportStream, Item};
 use crate::claude_export::{Fragment, ListedPart, SCHEMA_IDENTIFIER};
@@ -341,15 +341,15 @@ impl InitialImportWorker {
         }
         .publish(&mut tx)
         .await?;
-        enqueue_reports_in(
-            &mut tx,
-            run_id,
-            input.export_id,
-            input.archive_id,
-            summary_from(&report).with_omitted(omitted),
-        )
-        .await?;
-        if self.commit_or_stop(tx, run_id, input.account_id).await? {
+        if self
+            .commit_or_stop(
+                tx,
+                run_id,
+                (input.account_id, input.archive_id),
+                summary_from(&report).with_omitted(omitted),
+            )
+            .await?
+        {
             self.discard(tally.blobs).await?;
         }
         Ok(())
