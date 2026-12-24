@@ -154,6 +154,8 @@ pub struct Limits {
     pub max_total_extracted_bytes: u64,
     /// Maximum declared ZIP compression ratio accepted from one entry.
     pub max_compression_ratio: u32,
+    /// Largest single record, such as one conversation, that an import holds in memory.
+    pub max_record_bytes: u64,
 }
 
 /// One configuration violation. The offending key and the rule it broke, and
@@ -433,6 +435,9 @@ fn apply_limit_entry(
         "RATATOSKR__LIMITS__MAX_COMPRESSION_RATIO" => {
             parse_positive::<u32>(value).map(|parsed| limits.max_compression_ratio = parsed)
         }
+        "RATATOSKR__LIMITS__MAX_RECORD_BYTES" => {
+            parse_positive::<u64>(value).map(|parsed| limits.max_record_bytes = parsed)
+        }
         _ => return None,
     };
     Some(applied)
@@ -504,6 +509,7 @@ impl Default for Config {
                 max_entry_bytes: 1024 * 1024 * 1024,
                 max_total_extracted_bytes: 10 * 1024 * 1024 * 1024,
                 max_compression_ratio: 100,
+                max_record_bytes: 100 * 1024 * 1024,
             },
             receipt: ReceiptConfig {
                 listen_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8097),

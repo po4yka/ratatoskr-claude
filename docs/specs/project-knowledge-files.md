@@ -15,10 +15,12 @@ The import ingests every knowledge file before it builds the completeness report
 
 | Outcome | When | Source row |
 |---|---|---|
-| Verified | SHA-256 and length match the declared digest and the stored bytes | `blob_ref`, `content_hash`, `byte_size`, `locally_backed_up` true |
-| Quarantined | Digest mismatch, no declared digest, or an invalid media type | The evidence blob, `locally_backed_up` false |
+| Verified | SHA-256 and length match the declared digest and the stored bytes, or the bytes are text of the export itself | `blob_ref`, `content_hash`, `byte_size`, `locally_backed_up` true |
+| Quarantined | Digest mismatch, no declared digest for a separate file, or an invalid media type | The evidence blob, `locally_backed_up` false |
 | Reference only | No bytes supplied | No blob |
 
+- Text that stands inside the export, such as a document of a Claude project, was not transferred on its own. The
+  verified digest of the raw archive covers it, so no digest is expected beside it.
 - A quarantined file adds a stable warning without file content, is never exposed as a verified backup and is
   never dropped. It makes the import `assets_partial` and the operation `partially_succeeded`.
 - An archive whose knowledge files are all verified, with no other gap, ends `completed` and `complete`, and

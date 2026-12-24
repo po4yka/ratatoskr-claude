@@ -34,6 +34,7 @@ pub(crate) fn limits() -> Limits {
         max_entry_bytes: 1_048_576,
         max_total_extracted_bytes: 2_097_152,
         max_compression_ratio: 100,
+        max_record_bytes: 1_048_576,
     }
 }
 
@@ -125,7 +126,11 @@ impl Series {
 
     /// Receives `export` as a new archive of `account`.
     pub(crate) async fn receive_as(&self, account: Uuid, export: &serde_json::Value) -> Uuid {
-        let archive = zip_of(export);
+        self.receive_archive_as(account, &zip_of(export)).await
+    }
+
+    /// Receives `archive`, a whole ZIP, as a new archive of `account`.
+    pub(crate) async fn receive_archive_as(&self, account: Uuid, archive: &[u8]) -> Uuid {
         let operation_id = Uuid::now_v7();
         ratatoskr_claude_archive::receipt::receive_platform_operation_archive(
             &self.db.database,
@@ -135,10 +140,10 @@ impl Series {
                 organization: None,
             },
             AcquisitionMode::ConsumerExport,
-            std::io::Cursor::new(&archive),
+            std::io::Cursor::new(archive),
             10 * 1024 * 1024 * 1024,
             &ArchiveIdentity {
-                sha256: ratatoskr_claude_archive::test_support::sha256_hex(&archive),
+                sha256: ratatoskr_claude_archive::test_support::sha256_hex(archive),
                 byte_size: u64::try_from(archive.len()).expect("the fixture length fits"),
             },
             PlatformOperation { operation_id },

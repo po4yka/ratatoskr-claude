@@ -11,7 +11,7 @@
 //! configured account mapping. An account without a mapping has no Knowledge tenant, so it emits
 //! no fact; the operation reports still flow.
 //!
-//! Verified only against the documented synthetic export schema.
+//! Verified only with synthetic exports.
 
 use std::collections::{HashMap, HashSet};
 
@@ -41,8 +41,8 @@ use crate::{
     ReparseError,
 };
 use loaders::{
-    artifact_fact, conversation_fact, head_already_announced, load_artifacts, load_conversations,
-    load_projects, project_fact,
+    artifact_fact, conversation_fact, conversation_size, head_already_announced, load_artifacts,
+    load_conversations, load_projects, observed_conversations, project_fact,
 };
 pub(crate) use reannounce::{Deletion, Survivors, reannounce};
 
@@ -183,11 +183,69 @@ pub(crate) struct ImportProjection<'a> {
 /// The record counts that decide which gaps an import must name.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct GapInput {
-    pub(crate) complete: bool,
-    pub(crate) unknown_variants: u64,
-    pub(crate) missing_files: u64,
-    pub(crate) quarantined_files: u64,
+    complete: bool,
+    /// One count per entry of [`GAPS`].
+    counts: [u64; GAPS.len()],
 }
+
+/// The count that shows a loss, the gap kind that names it and its text.
+const GAPS: [(&str, &str, &str); 11] = [
+    (
+        "unknown_variants",
+        "unrecognized_record",
+        "Provider records this parser does not recognize were preserved without interpretation.",
+    ),
+    (
+        "missing_knowledge_files",
+        "missing_file",
+        "Project knowledge files were referenced without bytes in the archive.",
+    ),
+    (
+        "quarantined_knowledge_files",
+        "quarantined_file",
+        "Project knowledge files failed verification and were kept inert.",
+    ),
+    (
+        "unreadable_records",
+        "unreadable_record",
+        "Records that could not be read stay in the raw archive only.",
+    ),
+    (
+        "unreadable_times",
+        "unreadable_time",
+        "Times that are no valid instant were left out.",
+    ),
+    (
+        "unknown_files",
+        "unrecognized_file",
+        "Files this parser does not recognize stay in the raw archive only.",
+    ),
+    (
+        "missing_uploads",
+        "missing_upload",
+        "Uploaded files were referenced without bytes in the archive.",
+    ),
+    (
+        "unresolved_artifact_versions",
+        "unresolved_artifact_version",
+        "Artifact versions whose text could not be rebuilt were kept without it.",
+    ),
+    (
+        "unlinked_messages",
+        "unlinked_message",
+        "Messages name a parent that is not in their conversation.",
+    ),
+    (
+        "replaced_characters",
+        "replaced_character",
+        "Characters that no text can hold were replaced.",
+    ),
+    (
+        "unconfirmed_parts",
+        "unconfirmed_part",
+        "The export lists parts that are not proven to be received.",
+    ),
+];
 
 impl GapInput {
     /// Reads the counts from a persisted `discovered_counts` document.
@@ -200,9 +258,7 @@ impl GapInput {
         };
         Self {
             complete: status == "complete",
-            unknown_variants: count("unknown_variants"),
-            missing_files: count("missing_knowledge_files"),
-            quarantined_files: count("quarantined_knowledge_files"),
+            counts: GAPS.map(|(name, _, _)| count(name)),
         }
     }
 }
@@ -213,23 +269,7 @@ impl GapInput {
 /// a status without a specific cause is named as such instead of being left blank.
 pub(crate) fn gaps_for(input: GapInput) -> Vec<AiGap> {
     let mut gaps = Vec::new();
-    for (count, kind, detail) in [
-        (
-            input.unknown_variants,
-            "unrecognized_record",
-            "Provider records this parser does not recognize were preserved without interpretation.",
-        ),
-        (
-            input.missing_files,
-            "missing_file",
-            "Project knowledge files were referenced without bytes in the archive.",
-        ),
-        (
-            input.quarantined_files,
-            "quarantined_file",
-            "Project knowledge files failed verification and were kept inert.",
-        ),
-    ] {
+    for (count, (_, kind, detail)) in input.counts.into_iter().zip(GAPS) {
         if count > 0 {
             gaps.extend(gap(kind, detail, Some(count)));
         }
@@ -278,124 +318,112 @@ impl ImportProjection<'_> {
             );
             return Ok(Omitted::default());
         };
+        // The head goes out first and is written last, when every omission is known: the pump orders
+        // facts by occurrence time, and each subject below is stamped later than this instant.
         let imported_at = WireTimestamp::now();
         let provider = claude()?;
         let source_export = contract_blob_ref(self.raw)?;
-        let mut subjects = Vec::new();
+        let mut announced = 0_usize;
         let mut omitted = Omitted::default();
         for project in
             load_projects(transaction, self.export_id, &provider, &mut omitted, None).await?
         {
-            if let Some(fact) = project_fact(
-                transaction,
-                self.provenance(
-                    owner,
-                    &provider,
-                    &source_export,
-                    imported_at,
-                    &project.stamp,
-                ),
-                project,
-            )
-            .await?
-            {
-                subjects.push(fact);
+            let provenance = self.provenance(
+                owner,
+                &provider,
+                &source_export,
+                imported_at,
+                &project.stamp,
+            );
+            if let Some(fact) = project_fact(transaction, provenance, project).await? {
+                announced += self.enqueue(transaction, &fact, &mut omitted).await?;
             }
         }
-        let conversations = load_conversations(
-            transaction,
-            self.export_id,
-            owner,
-            &provider,
-            &mut omitted,
-            None,
-        )
-        .await?;
-        let counts = (
-            u32::try_from(conversations.len()).unwrap_or(u32::MAX),
-            conversations
-                .iter()
-                .map(|conversation| u32::try_from(conversation.messages.len()).unwrap_or(u32::MAX))
-                .fold(0_u32, u32::saturating_add),
-        );
-        for conversation in conversations {
-            if let Some(fact) = conversation_fact(
+        // One conversation at a time: together they can be larger than the memory of the process.
+        let mut counts = (0_u32, 0_u32);
+        for conversation_id in observed_conversations(transaction, self.export_id).await? {
+            let size = conversation_size(transaction, conversation_id).await?;
+            if size.bytes > self.max_event_bytes {
+                counts = (
+                    counts.0.saturating_add(1),
+                    counts.1.saturating_add(size.messages),
+                );
+                too_large(&mut omitted);
+                continue;
+            }
+            let loaded = load_conversations(
                 transaction,
-                self.provenance(
-                    owner,
-                    &provider,
-                    &source_export,
-                    imported_at,
-                    &(
-                        conversation.parser_name.clone(),
-                        conversation.parser_version.clone(),
-                    ),
-                ),
-                conversation,
+                self.export_id,
+                owner,
+                &provider,
+                &mut omitted,
+                Some(&[conversation_id]),
             )
-            .await?
-            {
-                subjects.push(fact);
+            .await?;
+            for conversation in loaded {
+                counts = (
+                    counts.0.saturating_add(1),
+                    counts.1.saturating_add(size.messages),
+                );
+                let stamp = (
+                    conversation.parser_name.clone(),
+                    conversation.parser_version.clone(),
+                );
+                let provenance =
+                    self.provenance(owner, &provider, &source_export, imported_at, &stamp);
+                if let Some(fact) = conversation_fact(transaction, provenance, conversation).await?
+                {
+                    announced += self.enqueue(transaction, &fact, &mut omitted).await?;
+                }
             }
         }
-        subjects.extend(
-            self.artifact_facts(
+        for fact in self
+            .artifact_facts(
                 transaction,
                 (owner, &provider),
                 (&source_export, imported_at),
                 &mut omitted,
             )
-            .await?,
-        );
-        let subjects = self.within_the_event_limit(subjects, &mut omitted)?;
+            .await?
+        {
+            announced += self.enqueue(transaction, &fact, &mut omitted).await?;
+        }
         // An omission alone is reason enough to re-announce the head: it is the only place the
         // loss is visible.
-        if subjects.is_empty() && !self.head_always && omitted.is_empty() {
+        if announced == 0 && !self.head_always && omitted.is_empty() {
             return Ok(omitted);
         }
 
         let head = self.head(owner, provider, source_export, imported_at, counts, omitted)?;
         // A repeated reparse of an archive with the same omissions would announce the same gaps
         // again; only a change in what the head says is worth an event.
-        if subjects.is_empty()
-            && !self.head_always
-            && head_already_announced(transaction, &head).await?
+        if announced == 0 && !self.head_always && head_already_announced(transaction, &head).await?
         {
             return Ok(omitted);
         }
         ArchiveOutbox::enqueue_in(transaction, &ArchiveEventFact::Imported(head), imported_at)
             .await?;
-        for fact in subjects {
-            // Each fact is stamped when it is enqueued, so the pump's order by occurrence time
-            // is the order of this function even where event ids share a millisecond.
-            ArchiveOutbox::enqueue_in(transaction, &fact, WireTimestamp::now()).await?;
-        }
         Ok(omitted)
     }
 
-    /// The facts that fit the event limit; each other fact is counted in `omitted` and dropped.
-    ///
-    /// A fact is never truncated or split. The publish-time check in the pump stays as the
-    /// backstop for a broker whose limit is lower than the configured one.
-    fn within_the_event_limit(
+    /// Enqueues one fact and returns how many were enqueued. A fact over the event limit is counted
+    /// in `omitted` instead: it is never truncated or split. The publish-time check in the pump
+    /// stays as the backstop for a broker whose limit is lower than the configured one.
+    async fn enqueue(
         &self,
-        subjects: Vec<ArchiveEventFact>,
+        transaction: &mut Transaction<'_, Postgres>,
+        fact: &ArchiveEventFact,
         omitted: &mut Omitted,
-    ) -> Result<Vec<ArchiveEventFact>, ReparseError> {
-        let measured_at = WireTimestamp::now();
-        let mut kept = Vec::with_capacity(subjects.len());
-        for fact in subjects {
-            if fact.wire_len(measured_at)? > self.max_event_bytes {
-                tracing::warn!(
-                    class = "fact_too_large",
-                    "a fact exceeds the event size limit and is not enqueued"
-                );
-                omitted.too_large += 1;
-            } else {
-                kept.push(fact);
-            }
+    ) -> Result<usize, ReparseError> {
+        let now = WireTimestamp::now();
+        if fact.wire_len(now)? > self.max_event_bytes {
+            too_large(omitted);
+            return Ok(0);
         }
-        Ok(kept)
+        // Each fact is stamped when it is enqueued, so the pump's order by occurrence time is the
+        // order of this function even where event ids share a millisecond.
+        ArchiveOutbox::enqueue_in(transaction, fact, now).await?;
+        Ok(1)
     }
 
     /// The Artifact facts of the export that changed, in the order the import announces them.
@@ -495,6 +523,14 @@ impl ImportProjection<'_> {
             extensions: Extensions::new(),
         })
     }
+}
+
+fn too_large(omitted: &mut Omitted) {
+    tracing::warn!(
+        class = "fact_too_large",
+        "a fact exceeds the event size limit and is not enqueued"
+    );
+    omitted.too_large += 1;
 }
 
 fn claude() -> Result<AiProvider, ArchiveEventError> {

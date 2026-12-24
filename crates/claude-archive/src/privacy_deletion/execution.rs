@@ -10,7 +10,7 @@ use super::{
     DeletionCompletionReport, FinalizationFault, PgPool, PrivacyDeletionExecutionError,
     PrivacyDeletionExecutor, ResolvedDeletionBlob, Uuid, lock_tenant,
 };
-use crate::blob_protocol::{blob_lock, referenced_among};
+use crate::blob_protocol::{blob_lock, close_erasure_gate, referenced_among};
 
 impl PrivacyDeletionExecutor {
     /// Creates an executor over the Claude Archive database.
@@ -157,6 +157,7 @@ impl PrivacyDeletionExecutor {
         let mut transaction = self.pool.begin().await?;
         let request = load_request(&mut transaction, request_id).await?;
         lock_tenant(&mut transaction, &request.tenant_ref).await?;
+        close_erasure_gate(&mut transaction).await?;
         blob_lock(&mut transaction, &resolved.reference.digest_hex).await?;
         let still_referenced = referenced_among(&mut transaction, &[key.to_owned()]).await?;
         let outcome = if still_referenced.is_empty() {

@@ -2,24 +2,13 @@
 
 use std::sync::Arc;
 
-use ratatoskr_ai_archive_contracts::{
-    AiArchiveCompleteness, AiArchiveOperationSummary, AiProvider,
-};
-use ratatoskr_error_contracts::{ErrorCode, WarningEnvelope};
-use ratatoskr_event_envelope::{EventEnvelope, EventPayload};
-use ratatoskr_identifiers::{
-    AiArchiveId, EntityRef, EventId, Extensions, OperationId, SafeMessage, WireTimestamp,
-};
-use ratatoskr_operation_contracts::{
-    OperationReported, OperationResultKind, OperationResultRef, OperationStatus,
-};
-use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use ratatoskr_ai_archive_contracts::platform_receipt::incomplete_import_warning;
+mod report;
+mod stream;
 
-use crate::contract_projection::{GapInput, ImportProjection, Omitted, ReportView, gaps_for};
+use crate::contract_projection::{ImportProjection, ReportView};
 use crate::import_artifacts::{persist_artifacts, register_blobs};
 use crate::initial_projection::persist_initial_projection;
 use crate::reparse::{
@@ -30,12 +19,21 @@ use crate::{
     ArchiveInspector, BlobRef, BlobStore, DigestAlgorithm, Limits, MediaType, ParserCapability,
     ParserExecutionInput, ParserIdentity, ParserRegistry, PlatformUsers,
 };
+use report::{
+    completeness_status, enqueue_reports, enqueue_reports_in, load_summary, mark_permanent_failure,
+    report_failed_operations, summary_from,
+};
 
-/// The warning code of an import that left facts out because they exceed the event limit.
-const FACTS_TOO_LARGE_WARNING_CODE: &str = "ai_archive.facts.too_large";
-/// The user-facing text of [`FACTS_TOO_LARGE_WARNING_CODE`].
-const FACTS_TOO_LARGE_WARNING_MESSAGE: &str =
-    "Some conversations are too large to add to the library.";
+/// What an import needs its parser to read.
+const CAPABILITIES: [ParserCapability; 7] = [
+    ParserCapability::Projects,
+    ParserCapability::ProjectInstructions,
+    ParserCapability::ProjectKnowledgeFiles,
+    ParserCapability::Conversations,
+    ParserCapability::Messages,
+    ParserCapability::ContentParts,
+    ParserCapability::Artifacts,
+];
 
 /// Restart-safe executor for stored raw archives and late operation bindings.
 #[derive(Debug, Clone)]
@@ -119,12 +117,13 @@ impl InitialImportWorker {
             "select r.run_id,e.export_id,e.ai_archive_id,e.account_ref,e.blob_ref,e.archive_hash,
                     e.byte_size,e.acquisition,r.state
              from claude_archive.import_runs r join claude_archive.exports e on e.export_id=r.export_id
-             where r.state in ('received','stored','inspecting','schema_detected','extracting',
-                               'staging','validating','reconciling','publishing')
+             where (r.state in ('received','stored','inspecting','schema_detected','extracting',
+                                'staging','validating','reconciling','publishing')
+                    and (r.next_attempt_at is null or r.next_attempt_at<=now()))
                 or (r.state in ('completed','partial','failed') and exists (
                     select 1 from claude_archive.platform_operation_imports p
                     where p.import_run_id=r.run_id and p.reported_at is null))
-             order by r.started_at,r.run_id limit 1",
+             order by coalesce(r.next_attempt_at,r.started_at),r.run_id limit 1",
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -153,49 +152,98 @@ impl InitialImportWorker {
             enqueue_reports(&self.pool, run_id, export_id, archive_id, summary).await?;
             return Ok(1);
         }
-        let account_id = account_id.ok_or(ReparseError::Conflict)?;
-        let prepared = self
-            .prepare_initial_import(InitialImportInput {
-                export_id,
-                archive_id,
-                account_id,
-                blob_key,
-                hash,
-                byte_size,
-                mode,
-            })
-            .await;
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) if is_permanent_import_error(&error) => {
-                mark_permanent_failure(&self.pool, run_id, failure_class(&error)).await?;
-                return Ok(1);
+        claim_attempt(&self.pool, run_id).await?;
+        let imported = match account_id {
+            Some(account_id) => {
+                self.import(
+                    run_id,
+                    InitialImportInput {
+                        export_id,
+                        archive_id,
+                        account_id,
+                        blob_key,
+                        hash,
+                        byte_size,
+                        mode,
+                    },
+                )
+                .await
             }
-            Err(error) => return Err(error),
+            // Nothing imports an organization export yet, and a retry changes nothing about that.
+            None => Err(ImportFailure::Prepare(ReparseError::Conflict)),
         };
-        self.persist_initial_import(run_id, archive_id, &prepared)
-            .await?;
-        Ok(1)
+        match imported {
+            Ok(()) => Ok(1),
+            Err(ImportFailure::Prepare(error)) if is_permanent_import_error(&error) => {
+                mark_permanent_failure(&self.pool, run_id, failure_class(&error)).await?;
+                Ok(1)
+            }
+            Err(ImportFailure::Prepare(error) | ImportFailure::Persist(error)) => {
+                tracing::warn!(class = failure_class(&error), run_id = %run_id, "an archive import attempt failed and will be repeated");
+                Err(error)
+            }
+        }
+    }
+
+    /// Imports one archive, whichever of the two parsers its structure selects.
+    async fn import(&self, run_id: Uuid, input: InitialImportInput) -> Result<(), ImportFailure> {
+        let raw = raw_archive(&input).map_err(ImportFailure::Prepare)?;
+        let inventory = self.inspect(&raw).await.map_err(ImportFailure::Prepare)?;
+        if self
+            .names_its_schema(&raw, &inventory)
+            .await
+            .map_err(ImportFailure::Prepare)?
+        {
+            let archive_id = input.archive_id;
+            let prepared = self
+                .prepare_initial_import(input, raw, &inventory)
+                .await
+                .map_err(ImportFailure::Prepare)?;
+            self.persist_initial_import(run_id, archive_id, &prepared)
+                .await
+                .map_err(ImportFailure::Persist)
+        } else {
+            self.import_stream(run_id, &input, raw, inventory).await
+        }
+    }
+
+    /// Checks the structure of the raw archive away from the async threads: it is hashed whole.
+    async fn inspect(&self, raw: &BlobRef) -> Result<crate::ArchiveInventory, ReparseError> {
+        let (inspector, blobs, raw) = (
+            ArchiveInspector::new(&self.limits),
+            self.blobs.clone(),
+            raw.clone(),
+        );
+        tokio::task::spawn_blocking(move || inspector.inspect(&blobs, &raw))
+            .await
+            .map_err(|error| ReparseError::Intake(std::io::Error::other(error).into()))?
+            .map_err(ReparseError::from)
+    }
+
+    /// Whether the first JSON entry is one object that names its schema, as the synthetic export
+    /// does. The provider's own export names none.
+    async fn names_its_schema(
+        &self,
+        raw: &BlobRef,
+        inventory: &crate::ArchiveInventory,
+    ) -> Result<bool, ReparseError> {
+        let (blobs, raw, inventory) = (self.blobs.clone(), raw.clone(), inventory.clone());
+        let limit = self.limits.max_record_bytes;
+        tokio::task::spawn_blocking(move || {
+            crate::claude_export::reader::names_its_schema(&blobs, &raw, &inventory, limit)
+        })
+        .await
+        .map_err(|error| ReparseError::Intake(std::io::Error::other(error).into()))?
+        .map_err(ReparseError::from)
     }
 
     async fn prepare_initial_import(
         &self,
         input: InitialImportInput,
+        raw: BlobRef,
+        inventory: &crate::ArchiveInventory,
     ) -> Result<PreparedInitialImport, ReparseError> {
-        let digest = encode_hex(&input.hash);
-        if input.blob_key != format!("sha256/{digest}") || input.byte_size < 0 {
-            return Err(ReparseError::Conflict);
-        }
-        let raw = BlobRef {
-            owner_service: crate::blob_store::OWNER_SERVICE.to_owned(),
-            algorithm: DigestAlgorithm::Sha256,
-            digest_hex: digest,
-            media_type: MediaType::parse("application/zip")?,
-            length_bytes: u64::try_from(input.byte_size).map_err(|_| ReparseError::Conflict)?,
-        };
-        self.blobs.verify(&raw)?;
-        let inventory = ArchiveInspector::new(&self.limits).inspect(&self.blobs, &raw)?;
-        let evidence = read_parser_evidence(&self.blobs.read(&raw)?, &inventory)?;
+        let evidence = read_parser_evidence(&self.blobs.read(&raw)?, inventory)?;
         let schema = serde_json::from_slice::<serde_json::Value>(&evidence)
             .ok()
             .and_then(|value| {
@@ -208,15 +256,7 @@ impl InitialImportWorker {
         let acquisition =
             crate::AcquisitionMode::parse(&input.mode).ok_or(ReparseError::Conflict)?;
         let detected = crate::DetectedSchema::new(acquisition, schema);
-        let capabilities = [
-            ParserCapability::Projects,
-            ParserCapability::ProjectInstructions,
-            ParserCapability::ProjectKnowledgeFiles,
-            ParserCapability::Conversations,
-            ParserCapability::Messages,
-            ParserCapability::ContentParts,
-            ParserCapability::Artifacts,
-        ];
+        let capabilities = CAPABILITIES;
         let descriptor = self
             .registry
             .select(&detected, &capabilities)
@@ -254,7 +294,7 @@ impl InitialImportWorker {
             &raw.digest_hex,
             &current,
             &parsed,
-        );
+        )?;
         Ok(PreparedInitialImport {
             plan: ReparsePlan {
                 report,
@@ -291,19 +331,7 @@ impl InitialImportWorker {
                 .map(|warning| &warning.code)
                 .collect::<Vec<_>>(),
         )?;
-        let counts = serde_json::json!({
-            "projects": prepared.completeness.counts.projects,
-            "project_instructions": prepared.completeness.counts.project_instructions,
-            "knowledge_references": prepared.completeness.counts.knowledge_references,
-            "verified_knowledge_files": prepared.completeness.counts.verified_knowledge_files,
-            "missing_knowledge_files": prepared.completeness.counts.missing_knowledge_files,
-            "quarantined_knowledge_files": prepared.completeness.counts.quarantined_knowledge_files,
-            "conversations": prepared.completeness.counts.conversations,
-            "messages": prepared.completeness.counts.messages,
-            "unknown_variants": prepared.completeness.counts.unknown_variants,
-            "locally_backed_up_entities": prepared.completeness.counts.locally_backed_up_entities,
-            "reference_only_entities": prepared.completeness.counts.reference_only_entities,
-        });
+        let counts = prepared.completeness.counts.to_json();
         let status = completeness_status(prepared.completeness.status);
         let terminal_state = if prepared.completeness.status == crate::CompletenessStatus::Complete
         {
@@ -378,6 +406,46 @@ impl InitialImportWorker {
     }
 }
 
+/// Which half of an import failed. A failure to persist is always worth another attempt.
+#[derive(Debug)]
+enum ImportFailure {
+    Prepare(ReparseError),
+    Persist(ReparseError),
+}
+
+/// Counts an attempt before it starts and moves the run behind the others: at once for the first
+/// attempt, then 5 seconds later and twice as long each time, up to 5 minutes. It is written first
+/// so that an archive which ends the process does not come first again after the restart.
+async fn claim_attempt(pool: &PgPool, run_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update claude_archive.import_runs
+         set attempt_count = attempt_count + 1,
+             next_attempt_at = now() + case when attempt_count = 0 then interval '0'
+                 else least(interval '5 seconds' * power(2, least(attempt_count, 10) - 1),
+                            interval '5 minutes') end
+         where run_id = $1",
+    )
+    .bind(run_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The reference of the stored raw archive.
+fn raw_archive(input: &InitialImportInput) -> Result<BlobRef, ReparseError> {
+    let digest = encode_hex(&input.hash);
+    if input.blob_key != format!("sha256/{digest}") || input.byte_size < 0 {
+        return Err(ReparseError::Conflict);
+    }
+    Ok(BlobRef {
+        owner_service: crate::blob_store::OWNER_SERVICE.to_owned(),
+        algorithm: DigestAlgorithm::Sha256,
+        digest_hex: digest,
+        media_type: MediaType::parse("application/zip")?,
+        length_bytes: u64::try_from(input.byte_size).map_err(|_| ReparseError::Conflict)?,
+    })
+}
+
 const fn is_permanent_import_error(error: &ReparseError) -> bool {
     matches!(
         error,
@@ -417,375 +485,9 @@ const fn failure_class(error: &ReparseError) -> &'static str {
     }
 }
 
-async fn mark_permanent_failure(
-    pool: &PgPool,
-    run_id: Uuid,
-    class: &'static str,
-) -> Result<(), ReparseError> {
-    let mut tx = pool.begin().await?;
-    sqlx::query(
-        "update claude_archive.import_runs
-         set state='failed', warnings='[\"claude.archive.invalid\"]'::jsonb, finished_at=now()
-         where run_id=$1 and state not in ('completed','partial','failed')",
-    )
-    .bind(run_id)
-    .execute(&mut *tx)
-    .await?;
-    report_failed_operations_in(&mut tx, run_id).await?;
-    tx.commit().await?;
-    tracing::warn!(class, run_id = %run_id, "an archive import failed permanently");
-    Ok(())
-}
-
-/// Reports the operations bound to a run that failed earlier and were not reported yet.
-async fn report_failed_operations(pool: &PgPool, run_id: Uuid) -> Result<(), ReparseError> {
-    let mut tx = pool.begin().await?;
-    report_failed_operations_in(&mut tx, run_id).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-/// Enqueues the `failed` operation report of every operation bound to a failed run that has not
-/// been reported yet, and marks each operation reported.
-async fn report_failed_operations_in(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    run_id: Uuid,
-) -> Result<(), ReparseError> {
-    let operations: Vec<Uuid> = sqlx::query_scalar(
-        "select operation_id from claude_archive.platform_operation_imports
-         where import_run_id=$1 and reported_at is null order by operation_id",
-    )
-    .bind(run_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    for operation_id in operations {
-        let report: OperationReported = serde_json::from_value(serde_json::json!({
-            "operation_id": operation_id,
-            "status": "failed",
-            "error": {
-                "code": "claude.archive.invalid",
-                "message": "The Claude archive could not be imported.",
-                "retryable": false,
-                "correlation_id": format!("operation:{operation_id}")
-            }
-        }))?;
-        let envelope = operation_report_envelope(&report)?;
-        let payload = serde_json::to_vec(&envelope.payload)?;
-        sqlx::query("insert into claude_archive.outbox_events (event_id,event_type,aggregate_type,aggregate_id,envelope,payload_digest,correlation_id,tenant_ref,occurred_at) values ($1,$2,'operation',$3,$4,$5,$6,null,$7::timestamptz) on conflict (event_type,payload_digest) do nothing")
-            .bind(envelope.event_id.0).bind(envelope.event_type.to_wire()).bind(operation_id.to_string())
-            .bind(serde_json::to_value(&envelope)?).bind(Sha256::digest(payload).as_slice())
-            .bind(envelope.correlation_id.to_string()).bind(envelope.occurred_at.to_string())
-            .execute(&mut **tx).await?;
-        sqlx::query("update claude_archive.platform_operation_imports set reported_at=now() where operation_id=$1 and reported_at is null")
-            .bind(operation_id).execute(&mut **tx).await?;
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ImportSummary {
-    completeness: AiArchiveCompleteness,
-    conversations: u32,
-    messages: u32,
-    assets: u32,
-    gaps: u32,
-    warnings: u32,
-    /// Facts the import did not enqueue because they exceed the event limit.
-    too_large: bool,
-}
-
-impl ImportSummary {
-    /// The summary of an import whose projection also lost `omitted` subjects: the operation
-    /// report agrees with the archive head about completeness and gaps.
-    fn with_omitted(self, omitted: Omitted) -> Self {
-        Self {
-            completeness: omitted.completeness(self.completeness),
-            gaps: self
-                .gaps
-                .saturating_add(u32::try_from(omitted.gaps().len()).unwrap_or(u32::MAX)),
-            too_large: omitted.too_large > 0,
-            ..self
-        }
-    }
-}
-
-fn summary_from(report: &crate::ArchiveCompletenessReport) -> ImportSummary {
-    ImportSummary {
-        completeness: contract_completeness(report.status),
-        conversations: u32::try_from(report.counts.conversations).unwrap_or(u32::MAX),
-        messages: u32::try_from(report.counts.messages).unwrap_or(u32::MAX),
-        assets: u32::try_from(report.counts.verified_knowledge_files).unwrap_or(u32::MAX),
-        gaps: u32::try_from(
-            gaps_for(GapInput {
-                complete: report.status == crate::CompletenessStatus::Complete,
-                unknown_variants: report.counts.unknown_variants,
-                missing_files: report.counts.missing_knowledge_files,
-                quarantined_files: report.counts.quarantined_knowledge_files,
-            })
-            .len(),
-        )
-        .unwrap_or(u32::MAX),
-        warnings: u32::try_from(report.warnings.len()).unwrap_or(u32::MAX),
-        too_large: false,
-    }
-}
-
-const fn contract_completeness(status: crate::CompletenessStatus) -> AiArchiveCompleteness {
-    match status {
-        crate::CompletenessStatus::Complete => AiArchiveCompleteness::Complete,
-        crate::CompletenessStatus::ConversationsComplete => {
-            AiArchiveCompleteness::ConversationsComplete
-        }
-        crate::CompletenessStatus::StructurallyPartial => {
-            AiArchiveCompleteness::StructurallyPartial
-        }
-        crate::CompletenessStatus::AssetsPartial => AiArchiveCompleteness::AssetsPartial,
-        crate::CompletenessStatus::Unknown => AiArchiveCompleteness::Unknown,
-        crate::CompletenessStatus::FailedValidation => AiArchiveCompleteness::FailedValidation,
-    }
-}
-
-const fn completeness_status(status: crate::CompletenessStatus) -> &'static str {
-    match status {
-        crate::CompletenessStatus::Complete => "complete",
-        crate::CompletenessStatus::ConversationsComplete => "conversations_complete",
-        crate::CompletenessStatus::StructurallyPartial => "structurally_partial",
-        crate::CompletenessStatus::AssetsPartial => "assets_partial",
-        crate::CompletenessStatus::Unknown => "unknown",
-        crate::CompletenessStatus::FailedValidation => "failed_validation",
-    }
-}
-
-async fn load_summary(pool: &PgPool, run_id: Uuid) -> Result<ImportSummary, ReparseError> {
-    let (status, counts, warnings): (String, serde_json::Value, Option<serde_json::Value>) =
-        sqlx::query_as(
-            "select status,discovered_counts,warnings from claude_archive.completeness_reports where run_id=$1",
-        )
-        .bind(run_id)
-        .fetch_one(pool)
-        .await?;
-    let count = |name: &str| {
-        counts
-            .get(name)
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok())
-            .unwrap_or_default()
-    };
-    let completeness = match status.as_str() {
-        "complete" => AiArchiveCompleteness::Complete,
-        "conversations_complete" => AiArchiveCompleteness::ConversationsComplete,
-        "assets_partial" => AiArchiveCompleteness::AssetsPartial,
-        "unknown" => AiArchiveCompleteness::Unknown,
-        "failed_validation" => AiArchiveCompleteness::FailedValidation,
-        _ => AiArchiveCompleteness::StructurallyPartial,
-    };
-    let gaps =
-        u32::try_from(gaps_for(GapInput::from_counts(&status, &counts)).len()).unwrap_or(u32::MAX);
-    Ok(ImportSummary {
-        completeness,
-        conversations: count("conversations"),
-        messages: count("messages"),
-        assets: count("verified_knowledge_files"),
-        gaps,
-        warnings: warnings
-            .as_ref()
-            .and_then(serde_json::Value::as_array)
-            .map_or(0, |values| u32::try_from(values.len()).unwrap_or(u32::MAX)),
-        too_large: false,
-    })
-}
-
-async fn enqueue_reports(
-    pool: &PgPool,
-    run_id: Uuid,
-    export_id: Uuid,
-    archive_id: Uuid,
-    summary: ImportSummary,
-) -> Result<(), ReparseError> {
-    let mut tx = pool.begin().await?;
-    enqueue_reports_in(&mut tx, run_id, export_id, archive_id, summary).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-async fn enqueue_reports_in(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    run_id: Uuid,
-    _export_id: Uuid,
-    archive_id: Uuid,
-    summary: ImportSummary,
-) -> Result<(), ReparseError> {
-    let operations: Vec<Uuid> = sqlx::query_scalar(
-        "select operation_id from claude_archive.platform_operation_imports
-         where import_run_id=$1 and reported_at is null order by operation_id",
-    )
-    .bind(run_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    for operation_id in operations {
-        let report = operation_report(operation_id, archive_id, summary)?;
-        let envelope = operation_report_envelope(&report)?;
-        let payload = serde_json::to_vec(&envelope.payload)?;
-        sqlx::query("insert into claude_archive.outbox_events (event_id,event_type,aggregate_type,aggregate_id,envelope,payload_digest,correlation_id,tenant_ref,occurred_at) values ($1,$2,'operation',$3,$4,$5,$6,null,$7::timestamptz) on conflict (event_type,payload_digest) do nothing")
-            .bind(envelope.event_id.0).bind(envelope.event_type.to_wire()).bind(operation_id.to_string())
-            .bind(serde_json::to_value(&envelope)?).bind(Sha256::digest(payload).as_slice())
-            .bind(envelope.correlation_id.to_string()).bind(envelope.occurred_at.to_string())
-            .execute(&mut **tx).await?;
-        sqlx::query("update claude_archive.platform_operation_imports set reported_at=now() where operation_id=$1 and reported_at is null")
-            .bind(operation_id).execute(&mut **tx).await?;
-    }
-    Ok(())
-}
-
-fn operation_report(
-    operation_id: Uuid,
-    archive_id: Uuid,
-    summary: ImportSummary,
-) -> Result<OperationReported, ReparseError> {
-    let archive =
-        AiArchiveId::parse(&archive_id.to_string()).map_err(|_| ReparseError::Conflict)?;
-    let operation =
-        OperationId::parse(&operation_id.to_string()).map_err(|_| ReparseError::Conflict)?;
-    let provider = AiProvider::parse("claude").map_err(|_| ReparseError::Conflict)?;
-    let result_kind =
-        OperationResultKind::parse("ai_archive.import").map_err(|_| ReparseError::Conflict)?;
-    let status = if summary.completeness == AiArchiveCompleteness::Complete {
-        OperationStatus::Succeeded
-    } else {
-        OperationStatus::PartiallySucceeded
-    };
-    Ok(OperationReported {
-        operation_id: operation,
-        status,
-        stage: None,
-        progress_percent: None,
-        results: vec![OperationResultRef {
-            result_kind,
-            target: EntityRef::from(archive),
-            blob: None,
-            ai_archive_import_summary: Some(AiArchiveOperationSummary {
-                ai_archive_id: archive,
-                provider,
-                completeness: summary.completeness,
-                conversation_count: summary.conversations,
-                message_count: summary.messages,
-                asset_count: summary.assets,
-                gap_count: summary.gaps,
-                warning_count: summary.warnings,
-            }),
-            extensions: Extensions::new(),
-        }],
-        error: None,
-        // A partial success without a diagnostic is invalid (S06 D3): the archive was imported,
-        // and the warning says it is not complete. Facts too large to enqueue are named as well,
-        // so the user is not told a success whose conversation Knowledge never receives (R2-04).
-        warnings: import_warnings(status, summary),
-        extensions: Extensions::new(),
-    })
-}
-
-fn import_warnings(status: OperationStatus, summary: ImportSummary) -> Vec<WarningEnvelope> {
-    let mut warnings = Vec::new();
-    if status == OperationStatus::PartiallySucceeded {
-        warnings.push(incomplete_import_warning());
-    }
-    if summary.too_large {
-        warnings.extend(facts_too_large_warning());
-    }
-    warnings
-}
-
-/// The warning for facts that exceed the event limit (XR-021 CONTRACTS.md R2-04 rule 4).
-fn facts_too_large_warning() -> Option<WarningEnvelope> {
-    Some(WarningEnvelope {
-        code: ErrorCode::parse(FACTS_TOO_LARGE_WARNING_CODE).ok()?,
-        message: SafeMessage::parse(FACTS_TOO_LARGE_WARNING_MESSAGE).ok()?,
-        field_path: None,
-        extensions: Extensions::new(),
-    })
-}
-
-fn operation_report_envelope(report: &OperationReported) -> Result<EventEnvelope, ReparseError> {
-    let event_id = EventId::new_v7();
-    let mut envelope: EventEnvelope = serde_json::from_value(serde_json::json!({
-        "event_id": event_id,
-        "event_type": OperationReported::EVENT_TYPE,
-        "occurred_at": WireTimestamp::now(),
-        "producer": "ratatoskr-claude",
-        "aggregate_id": EntityRef::from(report.operation_id),
-        "correlation_id": event_id.as_entity_ref(),
-        "schema_version": 1,
-        "payload": {}
-    }))?;
-    envelope
-        .set_payload(report)
-        .map_err(|_| ReparseError::Conflict)?;
-    Ok(envelope)
-}
-
 #[cfg(test)]
 mod tests {
-    use ratatoskr_ai_archive_contracts::platform_receipt::incomplete_import_warning;
-
     use super::*;
-
-    fn summary(completeness: AiArchiveCompleteness) -> ImportSummary {
-        ImportSummary {
-            completeness,
-            conversations: 1,
-            messages: 2,
-            assets: 0,
-            gaps: 1,
-            warnings: 0,
-            too_large: false,
-        }
-    }
-
-    #[test]
-    fn an_incomplete_import_reports_partial_success_with_the_contract_warning() {
-        let report = operation_report(
-            Uuid::now_v7(),
-            Uuid::now_v7(),
-            summary(AiArchiveCompleteness::AssetsPartial),
-        )
-        .expect("the report is built");
-
-        assert_eq!(
-            report.status,
-            OperationStatus::PartiallySucceeded,
-            "a non-complete import is a partial success"
-        );
-        assert_eq!(
-            report.warnings,
-            vec![incomplete_import_warning()],
-            "the partial success carries exactly the contract warning"
-        );
-        assert!(
-            report.error.is_none(),
-            "the partial success carries no error"
-        );
-        assert!(
-            report.validate().is_ok(),
-            "a producer must not emit a partial success without a diagnostic"
-        );
-    }
-
-    #[test]
-    fn a_complete_import_reports_success_without_warnings() {
-        let report = operation_report(
-            Uuid::now_v7(),
-            Uuid::now_v7(),
-            summary(AiArchiveCompleteness::Complete),
-        )
-        .expect("the report is built");
-
-        assert_eq!(report.status, OperationStatus::Succeeded);
-        assert_eq!(
-            report.warnings,
-            [] as [ratatoskr_error_contracts::WarningEnvelope; 0]
-        );
-        assert!(report.validate().is_ok());
-    }
 
     #[test]
     fn a_store_failure_while_ingesting_a_knowledge_file_is_never_permanent() {

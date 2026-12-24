@@ -10,6 +10,11 @@
     reason = "integration-test scaffolding: a failed setup step must fail the test loudly"
 )]
 
+#[allow(
+    dead_code,
+    reason = "this file builds only a project of the Claude consumer export"
+)]
+mod claude_export;
 mod cumulative;
 
 use cumulative::Series;
@@ -469,7 +474,26 @@ async fn purge_the_only_export(
 #[tokio::test]
 async fn an_eraser_that_removed_a_knowledge_blob_before_registration_does_not_leave_a_dangling_row()
 {
-    let series = Series::open("knowledge-erase-race").await;
+    let mut second = export_with(vec![verified_file()]);
+    second["projects"][0]["description"] = serde_json::json!("another account");
+    import_races_an_eraser("knowledge-erase-race", &cumulative::zip_of(&second)).await;
+}
+
+/// The same race against an import that is stored record by record. It holds the erasure gate and
+/// no digest lock.
+#[tokio::test]
+async fn an_eraser_and_a_streamed_import_wait_for_each_other() {
+    let project = serde_json::json!([{
+        "uuid": "p-1", "name": "n", "prompt_template": "",
+        "docs": [{"uuid": "d-1", "filename": "f.txt",
+                  "content": String::from_utf8_lossy(GARDEN_PLAN)}],
+    }]);
+    let archive = claude_export::archive(&[("projects.json", &claude_export::bytes(&project))]);
+    import_races_an_eraser("streamed-erase-race", &archive).await;
+}
+
+async fn import_races_an_eraser(label: &str, second: &[u8]) {
+    let series = Series::open(label).await;
     let (export_id, _) = series.import(&export_with(vec![verified_file()])).await;
     let wide = Database::connect(
         &database_url(series.db.name()),
@@ -497,9 +521,7 @@ async fn an_eraser_that_removed_a_knowledge_blob_before_registration_does_not_le
         .await
         .expect("the eraser reaches the knowledge blob and holds its digest lock");
     let other = cumulative::add_account(&series.db).await;
-    let mut second = export_with(vec![verified_file()]);
-    second["projects"][0]["description"] = serde_json::json!("another account");
-    series.receive_as(other, &second).await;
+    series.receive_archive_as(other, second).await;
     let pass = cumulative::worker_over(&series.db, &series.store, PlatformUsers::default());
     let import = tokio::spawn(async move { pass.process_pending_once().await });
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;

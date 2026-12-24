@@ -105,6 +105,11 @@ impl ProjectKnowledgeIngestor {
                 KnowledgeFileAnomaly::InvalidMediaType,
             ));
         }
+        if file.declared_sha256.is_none() && file.embedded {
+            return Ok(KnowledgeFileAvailability::Verified {
+                blob_ref: evidence_blob_ref,
+            });
+        }
         let Some(declared_sha256) = &file.declared_sha256 else {
             return Ok(quarantined(
                 evidence_blob_ref,

@@ -1,6 +1,6 @@
 # Ratatoskr Claude Archive Architecture
 
-> Status: target architecture. The service exists for a synthetic export schema; the README section
+> Status: target architecture. The service exists for the consumer export; the README section
 > Project status says what works today. These lists are the early target and differ from the tree: the
 > crates in section 3, the tables in section 4, the import states in section 9, the portable layout in
 > section 19, the message names in section 21 and the metric names in section 26. For the current names

@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 async-nats.workspace = true
+jiff.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 ratatoskr-ai-archive-contracts.workspace = true

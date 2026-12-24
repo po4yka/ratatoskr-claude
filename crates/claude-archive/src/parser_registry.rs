@@ -234,6 +234,12 @@ impl ParserRegistry {
             crate::ConsumerExportParser::descriptor(),
             Arc::new(ConsumerExecutor),
         )?;
+        // This parser reads one record at a time from the archive, so no executor over a whole
+        // document exists for it. The import worker calls it directly.
+        registry
+            .descriptors
+            .push(crate::claude_export::descriptor());
+        registry.compiled.push(None);
         Ok(registry)
     }
 

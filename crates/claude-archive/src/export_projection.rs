@@ -73,6 +73,10 @@ pub struct ProjectKnowledgeFile {
     pub declared_sha256: Option<String>,
     /// Supplied bytes before their separate `BlobStore` ingest classification.
     pub bytes: Option<Vec<u8>>,
+    /// Whether `bytes` are text of the parsed document itself. The verified digest of the raw
+    /// archive then covers them, and no provider digest is expected.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub embedded: bool,
     /// JSON Pointer for the source record.
     pub location: String,
     /// Parser provenance.
@@ -123,6 +127,10 @@ pub struct ArtifactVersion {
     pub declared_sha256: Option<String>,
     /// Supplied payload bytes before their separate `BlobStore` ingest classification.
     pub bytes: Option<Vec<u8>>,
+    /// Whether `bytes` are text of the parsed document itself. The verified digest of the raw
+    /// archive then covers them, and no provider digest is expected.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub embedded: bool,
     /// JSON Pointer for the source record.
     pub location: String,
     /// Inert original provider Artifact-version record.
@@ -144,6 +152,9 @@ pub struct Conversation {
     pub title: String,
     /// Provider creation timestamp text when observed.
     pub created_at: Option<String>,
+    /// Provider modification timestamp text when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
     /// Ordered message observations.
     pub messages: Vec<Message>,
     /// Parser provenance.
@@ -193,6 +204,17 @@ pub enum ContentPart {
         /// Parser provenance.
         parser: ParserStamp,
         /// Unrecognized provider fields retained as evidence.
+        unknown_fields: Vec<UnknownField>,
+    },
+    /// A provider content block of a known kind that is not prose, kept as the provider wrote it.
+    Block {
+        /// The stored part kind, such as `tool_call` or `attachment`.
+        block: String,
+        /// Original content-block object.
+        raw: Value,
+        /// Parser provenance.
+        parser: ParserStamp,
+        /// Fields of `raw` that no parser rule knows.
         unknown_fields: Vec<UnknownField>,
     },
     /// A provider content variant that this parser cannot interpret.
@@ -393,6 +415,7 @@ fn parse_knowledge_file(
         media_type: required_string(object, "media_type", &location)?.to_owned(),
         declared_sha256: optional_string(object, "sha256", &location)?,
         bytes: optional_bytes(object, "bytes", &location)?,
+        embedded: false,
         location: location.clone(),
         parser: parser.clone(),
         unknown_fields: unknown_fields(
@@ -466,6 +489,7 @@ fn parse_artifact_version(
         media_type: required_string(object, "media_type", &location)?.to_owned(),
         declared_sha256: optional_string(object, "sha256", &location)?,
         bytes: optional_bytes(object, "bytes", &location)?,
+        embedded: false,
         location: location.clone(),
         raw: value.clone(),
         parser: parser.clone(),
@@ -497,6 +521,7 @@ fn parse_conversation(
         project_external_id: optional_string(object, "project_id", &location)?,
         title: required_string(object, "title", &location)?.to_owned(),
         created_at: optional_string(object, "created_at", &location)?,
+        updated_at: None,
         messages,
         parser: parser.clone(),
         unknown_fields: unknown_fields(

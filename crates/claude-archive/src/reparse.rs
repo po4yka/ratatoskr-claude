@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::contract_projection::{ImportProjection, ReportView};
 use crate::entity_versions::{self, conversation_digest};
-use ratatoskr_identifiers::WireTimestamp;
+use crate::provider_time::provider_instant_text;
 use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -89,6 +89,38 @@ pub struct ReparsePlan {
     pub(crate) plan_fingerprint: Vec<u8>,
     pub(crate) evidence: Vec<u8>,
     pub(crate) parsed: ParsedExport,
+}
+
+impl ReparsePlan {
+    /// The frame in which a streamed import stores one record after the other. It is no plan an
+    /// operator can apply: its fingerprints are empty.
+    pub(crate) fn for_record(
+        tenant_id: Uuid,
+        export_id: Uuid,
+        target: ParserIdentity,
+        raw: BlobRef,
+    ) -> Self {
+        Self {
+            report: ReparseReport {
+                archive_id: Uuid::nil(),
+                target_parser: String::new(),
+                raw_digest: raw.digest_hex.clone(),
+                changes: Vec::new(),
+                warnings: Vec::new(),
+                event_subjects: Vec::new(),
+                completeness: String::new(),
+            },
+            tenant_id,
+            export_id,
+            target,
+            raw,
+            registry_fingerprint: Vec::new(),
+            projection_fingerprint: Vec::new(),
+            plan_fingerprint: Vec::new(),
+            evidence: Vec::new(),
+            parsed: ParsedExport::default(),
+        }
+    }
 }
 
 /// A conversation as one export presented it: the shared row and the digest of the version this
@@ -250,7 +282,7 @@ impl ReparseEngine {
                 .collect::<Vec<_>>(),
         )?;
         let projection_fingerprint = digest_current(&current)?;
-        let report = compare(archive_id, &target, &digest, &current, &parsed);
+        let report = compare(archive_id, &target, &digest, &current, &parsed)?;
         let plan_fingerprint = digest_json(&report)?;
         Ok(ReparsePlan {
             report,
@@ -382,6 +414,20 @@ pub(crate) fn read_parser_evidence(
     Ok(evidence)
 }
 
+/// The version of one conversation that this export already presented, when it did.
+pub(crate) async fn current_conversation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    (account_id, export_id): (Uuid, Uuid),
+    external_id: &str,
+) -> Result<BTreeMap<String, CurrentConversation>, sqlx::Error> {
+    let digest: Option<Option<String>> = sqlx::query_scalar("select o.content_digest from claude_archive.conversations c join claude_archive.export_observations o on o.subject_kind='conversation' and o.subject_id=c.conversation_id where c.account_id=$1 and c.external_conversation_id=$2 and o.export_id=$3")
+        .bind(account_id).bind(external_id).bind(export_id).fetch_optional(&mut **tx).await?;
+    Ok(digest
+        .map(|digest| (external_id.to_owned(), CurrentConversation { digest }))
+        .into_iter()
+        .collect())
+}
+
 pub(crate) async fn current_projection(
     pool: &PgPool,
     export_id: Uuid,
@@ -400,7 +446,7 @@ pub(crate) fn compare(
     raw_digest: &str,
     current: &BTreeMap<String, CurrentConversation>,
     parsed: &ParsedExport,
-) -> ReparseReport {
+) -> Result<ReparseReport, serde_json::Error> {
     let parsed_map = parsed
         .conversations
         .iter()
@@ -412,7 +458,7 @@ pub(crate) fn compare(
     for (id, item) in &parsed_map {
         let kind = match current.get(id) {
             None => ReparseChangeKind::Added,
-            Some(old) if old.digest.as_deref() == Some(conversation_digest(item).as_str()) => {
+            Some(old) if old.digest == Some(conversation_digest(item)?) => {
                 ReparseChangeKind::Unchanged
             }
             Some(_) => ReparseChangeKind::Changed,
@@ -440,7 +486,7 @@ pub(crate) fn compare(
     changes.sort_by(|a, b| (&a.subject_kind, &a.subject_id).cmp(&(&b.subject_kind, &b.subject_id)));
     warnings.sort_by(|a, b| (&a.code, &a.subject_id).cmp(&(&b.code, &b.subject_id)));
     event_subjects.sort();
-    ReparseReport {
+    Ok(ReparseReport {
         archive_id,
         target_parser: format!("{}@{}", target.identifier(), target.version()),
         raw_digest: raw_digest.to_owned(),
@@ -453,7 +499,7 @@ pub(crate) fn compare(
             "structurally_partial"
         }
         .to_owned(),
-    }
+    })
 }
 
 pub(crate) async fn apply_conversations(
@@ -499,15 +545,13 @@ async fn write_conversation(
             .bind(plan.tenant_id).bind(external).fetch_optional(&mut **tx).await?,
         None => None,
     };
-    let created = parsed
-        .created_at
-        .as_deref()
-        .and_then(|value| WireTimestamp::parse(value).ok())
-        .map(|instant| instant.to_string());
-    let digest = conversation_digest(parsed);
-    let id: Uuid = sqlx::query_scalar("insert into claude_archive.conversations (conversation_id,account_id,external_conversation_id,project_id,title,upstream_state,provider_created_at,parser_name,parser_version,content_digest) values ($1,$2,$3,$4,$5,'present',$6::timestamptz,$7,$8,$9) on conflict (account_id,external_conversation_id) do update set title=excluded.title,project_id=excluded.project_id,provider_created_at=excluded.provider_created_at,parser_name=case when claude_archive.conversations.content_digest is distinct from excluded.content_digest then excluded.parser_name else claude_archive.conversations.parser_name end,parser_version=case when claude_archive.conversations.content_digest is distinct from excluded.content_digest then excluded.parser_version else claude_archive.conversations.parser_version end,content_digest=excluded.content_digest,last_seen_at=now() returning conversation_id")
+    let created = provider_instant_text(parsed.created_at.as_deref());
+    let updated = provider_instant_text(parsed.updated_at.as_deref());
+    let digest = conversation_digest(parsed)?;
+    let id: Uuid = sqlx::query_scalar("insert into claude_archive.conversations (conversation_id,account_id,external_conversation_id,project_id,title,upstream_state,provider_created_at,parser_name,parser_version,content_digest,external_project_id,provider_updated_at) values ($1,$2,$3,$4,$5,'present',$6::timestamptz,$7,$8,$9,$10,$11::timestamptz) on conflict (account_id,external_conversation_id) do update set title=excluded.title,project_id=excluded.project_id,provider_created_at=excluded.provider_created_at,parser_name=case when claude_archive.conversations.content_digest is distinct from excluded.content_digest then excluded.parser_name else claude_archive.conversations.parser_name end,parser_version=case when claude_archive.conversations.content_digest is distinct from excluded.content_digest then excluded.parser_version else claude_archive.conversations.parser_version end,content_digest=excluded.content_digest,external_project_id=excluded.external_project_id,provider_updated_at=excluded.provider_updated_at,last_seen_at=now() returning conversation_id")
         .bind(Uuid::now_v7()).bind(plan.tenant_id).bind(&parsed.external_id).bind(project_id).bind(&parsed.title)
         .bind(created).bind(&parsed.parser.parser_identifier).bind(&parsed.parser.parser_version).bind(&digest)
+        .bind(&parsed.project_external_id).bind(updated)
         .fetch_one(&mut **tx).await?;
     entity_versions::present(
         tx,
@@ -515,7 +559,7 @@ async fn write_conversation(
         entity_versions::CONVERSATION,
         id,
         &digest,
-        serde_json::to_value(parsed)?,
+        serde_json::to_string(parsed)?,
     )
     .await?;
     Ok(id)
@@ -537,11 +581,7 @@ pub(crate) async fn persist_messages(
             "user" | "assistant" | "system" | "tool" | "internal" => message.role.as_str(),
             _ => "unknown",
         };
-        let created = message
-            .created_at
-            .as_deref()
-            .and_then(|value| WireTimestamp::parse(value).ok())
-            .map(|instant| instant.to_string());
+        let created = provider_instant_text(message.created_at.as_deref());
         let message_id: Uuid = sqlx::query_scalar("insert into claude_archive.messages (message_id,conversation_id,external_message_id,role,model,provider_created_at,source_ordinal,parser_name,parser_version) values ($1,$2,$3,$4,$5,$6::timestamptz,$7,$8,$9) on conflict (conversation_id,external_message_id) do update set role=excluded.role,model=excluded.model,last_seen_at=now() returning message_id")
             .bind(Uuid::now_v7()).bind(conversation_id).bind(&message.external_id).bind(role).bind(&message.model)
             .bind(created).bind(i32::try_from(ordinal).unwrap_or(i32::MAX))
@@ -556,6 +596,7 @@ pub(crate) async fn persist_messages(
                 crate::ContentPart::Markdown { markdown, .. } => {
                     ("markdown", Some(markdown.as_str()), None)
                 }
+                crate::ContentPart::Block { block, raw, .. } => (block.as_str(), None, Some(raw)),
                 crate::ContentPart::Unknown { raw, .. } => ("unknown", None, Some(raw)),
             };
             sqlx::query("insert into claude_archive.content_parts (content_part_id,message_id,part_index,part_kind,body,payload) values ($1,$2,$3,$4,$5,$6) on conflict (message_id,part_index) do nothing")

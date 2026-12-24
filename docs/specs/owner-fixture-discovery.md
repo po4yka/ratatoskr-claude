@@ -36,9 +36,14 @@ data reaching Git. The procedure is in
 
 ## Support claims
 
-- A provider schema stays unsupported until an admitted golden exercises its detector and parser, including
-  unknown-record preservation and the completeness output. The registry then refuses it, the raw archive
-  stays private, and the import is not reported as complete.
+- The evidence for the [Claude consumer export](claude-consumer-export.md) is public: descriptions of its files
+  and fields, and fixtures written by hand from them. The parser claims that shape and nothing more. No real
+  export was read, so the first import of the owner is the proof, and its completeness report names what the
+  descriptions missed.
+- A difference that a real import shows becomes a fixture only by the procedure above.
+- A schema without public evidence stays unsupported until an admitted golden exercises its detector and
+  parser, including unknown-record preservation and the completeness output. The import then fails and keeps the
+  raw archive.
 - A new incompatible shape starts a new private discovery record. It never widens an existing parser
   declaration silently.
 
