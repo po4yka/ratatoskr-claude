@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Json;
 use axum::Router;
@@ -32,45 +32,29 @@ use ratatoskr_claude_archive::{
 };
 
 use crate::fault::{Kind, reject};
+use ratatoskr_service_runtime::ComponentState;
 use serde::Serialize;
 use tokio::io::AsyncWriteExt as _;
 use tokio_util::io::SyncIoBridge;
 use uuid::Uuid;
 
 pub mod deletion_acks;
-pub mod durable;
 mod fault;
 pub mod lifecycle_commands;
 pub mod operation_cancels;
 pub mod operator_commands;
 mod read_api;
-
-/// No probe of this dependency has answered yet.
-const COMPONENT_ABSENT: u8 = 0;
-/// The last probe answered.
-const COMPONENT_UP: u8 = 1;
-/// The last probe did not answer.
-const COMPONENT_DOWN: u8 = 2;
+pub mod workers;
 
 /// The deployable role this process serves, one of one.
 pub const ROLE: &str = "archive";
 
-/// Shared process lifecycle used by readiness computation.
-///
-/// Readiness itself is startup and drain only; a dependency that flaps must
-/// not flap a process that is still accepting work correctly. What the last
-/// probe of each configured dependency found is REPORTED in the check list
-/// instead.
+/// The facts that readiness is computed from: the startup, the drain and every task of the process.
 #[derive(Debug, Default)]
 pub struct RuntimeState {
     startup_complete: AtomicBool,
     draining: AtomicBool,
-    database: AtomicU8,
-    blob_store: AtomicU8,
-    operation_report_publisher: AtomicU8,
-    deletion_ack_consumer: AtomicU8,
-    operation_cancel_consumer: AtomicU8,
-    initial_import_worker: AtomicU8,
+    tasks: ratatoskr_service_runtime::Readiness,
 }
 
 impl RuntimeState {
@@ -78,6 +62,14 @@ impl RuntimeState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Where the tasks of the process report. A probe of readiness only reads this: it must never
+    /// open a connection, or a saturated pool would make the health check the thing that finishes
+    /// it off.
+    #[must_use]
+    pub fn tasks(&self) -> ratatoskr_service_runtime::Readiness {
+        self.tasks.clone()
     }
 
     /// Configuration validated, telemetry installed, every configured
@@ -92,183 +84,63 @@ impl RuntimeState {
         self.draining.store(true, Ordering::Release);
     }
 
-    /// Record what the latest database probe found.
-    ///
-    /// Called by the prober, not by a request: a readiness probe must never
-    /// open a connection, or a saturated pool would make the health check the
-    /// thing that finishes it off.
-    pub fn set_database_reachable(&self, reachable: bool) {
-        self.database.store(
-            if reachable {
-                COMPONENT_UP
-            } else {
-                COMPONENT_DOWN
-            },
-            Ordering::Release,
-        );
-    }
-
-    /// Record what the latest blob-store writability probe found.
-    pub fn set_blob_store_writable(&self, writable: bool) {
-        self.blob_store.store(
-            if writable {
-                COMPONENT_UP
-            } else {
-                COMPONENT_DOWN
-            },
-            Ordering::Release,
-        );
-    }
-
-    /// Records whether the configured operation-report publisher currently
-    /// has authenticated broker authority.
-    pub fn set_operation_report_publisher_ready(&self, ready: bool) {
-        self.operation_report_publisher.store(
-            if ready { COMPONENT_UP } else { COMPONENT_DOWN },
-            Ordering::Release,
-        );
-    }
-
-    /// Records whether the consumer of Knowledge's deletion acknowledgements is attached to its
-    /// durable. Whether Knowledge answers is not part of it: a Knowledge outage must not make
-    /// this service unready (XR-021 CONTRACTS.md R5-11).
-    pub fn set_deletion_ack_consumer_ready(&self, ready: bool) {
-        self.deletion_ack_consumer.store(
-            if ready { COMPONENT_UP } else { COMPONENT_DOWN },
-            Ordering::Release,
-        );
-    }
-
-    /// Records whether the consumer of Platform's cancels is attached to its durable.
-    pub fn set_operation_cancel_consumer_ready(&self, ready: bool) {
-        self.operation_cancel_consumer.store(
-            if ready { COMPONENT_UP } else { COMPONENT_DOWN },
-            Ordering::Release,
-        );
-    }
-
-    /// Records whether the restart-safe initial import loop completed its latest pass.
-    pub fn set_initial_import_worker_ready(&self, ready: bool) {
-        self.initial_import_worker.store(
-            if ready { COMPONENT_UP } else { COMPONENT_DOWN },
-            Ordering::Release,
-        );
-    }
-
     /// Whether new work may be routed to this process.
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        let dependencies_up = |probe: &AtomicU8| {
-            matches!(
-                probe.load(Ordering::Acquire),
-                COMPONENT_ABSENT | COMPONENT_UP
-            )
-        };
         self.startup_complete.load(Ordering::Acquire)
             && !self.draining.load(Ordering::Acquire)
-            && dependencies_up(&self.database)
-            && dependencies_up(&self.blob_store)
-            && dependencies_up(&self.operation_report_publisher)
-            && dependencies_up(&self.deletion_ack_consumer)
-            && dependencies_up(&self.operation_cancel_consumer)
-            && dependencies_up(&self.initial_import_worker)
+            && self.tasks.is_ready()
     }
 
     /// The readiness checks, sorted by name so two consecutive bodies are
     /// byte-identical and `diff` stays usable at 03:00.
-    ///
-    /// A dependency that was never probed reports no check at all: a passing
-    /// check for something that does not exist is the readiness equivalent of
-    /// an always-zero metric.
     #[must_use]
     pub fn checks(&self) -> Vec<Check> {
         let draining = self.draining.load(Ordering::Acquire);
         let started = self.startup_complete.load(Ordering::Acquire);
         let mut checks = vec![
-            Check {
-                name: CheckName::Drain,
-                state: state(!draining),
-                reason: draining.then_some(CheckReason::ShutdownRequested),
-            },
-            Check {
-                name: CheckName::Startup,
-                state: state(started),
-                reason: (!started).then_some(CheckReason::StartupIncomplete),
-            },
+            check("drain", draining.then_some("shutdown_requested")),
+            check("startup", (!started).then_some("startup_incomplete")),
         ];
-
-        for (probe, name) in [
-            (&self.blob_store, CheckName::BlobStore),
-            (&self.database, CheckName::Database),
-            (
-                &self.operation_report_publisher,
-                CheckName::OperationReportPublisher,
-            ),
-            (&self.deletion_ack_consumer, CheckName::DeletionAckConsumer),
-            (
-                &self.operation_cancel_consumer,
-                CheckName::OperationCancelConsumer,
-            ),
-            (&self.initial_import_worker, CheckName::InitialImportWorker),
-        ] {
-            if probe.load(Ordering::Acquire) == COMPONENT_ABSENT {
-                continue;
-            }
-            let up = probe.load(Ordering::Acquire) == COMPONENT_UP;
-            checks.push(Check {
+        checks.extend(self.tasks.components().into_iter().map(|(name, state)| {
+            check(
                 name,
-                state: state(up),
-                reason: (!up).then_some(CheckReason::DependencyUnavailable),
-            });
-        }
-
-        checks.sort_unstable_by_key(|check| check.name);
+                match state {
+                    ComponentState::Ready => None,
+                    ComponentState::Down(reason) => Some(reason),
+                    _ => Some("unknown"),
+                },
+            )
+        }));
+        checks.sort_unstable_by(|left, right| left.name.cmp(&right.name));
         checks
     }
 }
 
-fn state(subject: bool) -> CheckState {
-    if subject {
-        CheckState::Pass
-    } else {
-        CheckState::Fail
+/// A check that fails for `reason`, or passes without one.
+fn check(name: impl Into<String>, reason: Option<&'static str>) -> Check {
+    Check {
+        name: name.into(),
+        state: if reason.is_none() {
+            CheckState::Pass
+        } else {
+            CheckState::Fail
+        },
+        reason,
     }
 }
 
 /// One readiness check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check {
-    /// The logical name of the subject.
-    pub name: CheckName,
+    /// `startup`, `drain` or the name of a task.
+    pub name: String,
     /// Whether the subject passes.
     pub state: CheckState,
-    /// Why it does not, when it does not.
+    /// Why it does not, when it does not: a fixed class, NEVER the text of an error. A driver
+    /// message can carry a host, a port and sometimes a password.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<CheckReason>,
-}
-
-/// A logical token from a closed set. Never a hostname, port, DSN or driver
-/// message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum CheckName {
-    /// The blob store root accepted its latest write probe.
-    BlobStore,
-    /// The database answers. Present only once one has been probed.
-    Database,
-    /// The consumer of Knowledge's deletion acknowledgements is attached to its durable.
-    DeletionAckConsumer,
-    /// No shutdown signal has arrived.
-    Drain,
-    /// The restart-safe initial import loop completed its latest bounded pass.
-    InitialImportWorker,
-    /// The consumer of Platform's cancels is attached to its durable.
-    OperationCancelConsumer,
-    /// The authenticated terminal-report publisher can use its subject.
-    OperationReportPublisher,
-    /// Configuration, telemetry and every configured listener are up.
-    Startup,
+    pub reason: Option<&'static str>,
 }
 
 /// Whether one check passes.
@@ -279,20 +151,6 @@ pub enum CheckState {
     Pass,
     /// The subject is not healthy.
     Fail,
-}
-
-/// A closed set of failure reasons. NEVER a formatted dependency error: a
-/// driver message can carry a host, a port and sometimes a password.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum CheckReason {
-    /// The process has not finished binding its listeners.
-    StartupIncomplete,
-    /// A shutdown signal arrived and this instance is draining.
-    ShutdownRequested,
-    /// The last probe did not answer.
-    DependencyUnavailable,
 }
 
 /// The Prometheus text exposition format the `metrics` crate renders.

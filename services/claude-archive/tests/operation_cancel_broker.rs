@@ -12,8 +12,11 @@ use async_nats::jetstream;
 use ratatoskr_claude_archive::test_support::{Broker, TestDatabase};
 use ratatoskr_claude_archive::{PlatformUsers, connect_event_bus};
 use ratatoskr_claude_archive_service::operation_cancels::{
-    CancelsSummary, DURABLE, consume_operation_cancels,
+    CancelHandler, DURABLE, SUBJECT, consumer,
 };
+use ratatoskr_claude_archive_service::workers::processor;
+use ratatoskr_service_runtime::{Readiness, Supervisor};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 fn command(operation: Uuid, user: Uuid) -> Vec<u8> {
@@ -65,7 +68,7 @@ async fn queued_import(db: &TestDatabase, account: Uuid, operation: Uuid) {
 async fn a_cancel_from_the_commands_stream_ends_the_queued_import() {
     let broker = Broker::authorized().expect("a broker with only the Claude stanza starts");
     broker
-        .provision_command_durable(DURABLE.name, DURABLE.filter_subject)
+        .provision_command_durable(DURABLE, SUBJECT)
         .await
         .expect("the stream and the durable are provisioned as Edge does");
     let db = TestDatabase::create().await.expect("a disposable database");
@@ -75,55 +78,57 @@ async fn a_cancel_from_the_commands_stream_ends_the_queued_import() {
     let client = connect_event_bus(&broker.url(), &broker.service_seed)
         .await
         .expect("the Claude identity connects");
-    let consumer = DURABLE
-        .attach(&jetstream::new(client))
-        .await
-        .expect("the durable is found under the deployed ACL");
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn({
-        let pool = db.database.pool().clone();
-        let users = PlatformUsers::new(&[(user, account)]);
-        async move {
-            consume_operation_cancels(&consumer, &pool, &users, async {
-                let _ignored = stopped.await;
-            })
-            .await
-        }
-    });
+    let mut tasks = Supervisor::new(Readiness::new(), CancellationToken::new());
+    let handler = CancelHandler {
+        users: PlatformUsers::new(&[(user, account)]),
+    };
+    let processor = processor(db.database.pool(), DURABLE, handler).expect("the schema has a name");
+    tasks.spawn_consumer(client, consumer(), processor);
     let platform = jetstream::new(broker.admin_client().await.expect("Platform connects"));
+    let cancel = command(operation, user);
     for body in [
         b"{ not an envelope".to_vec(),
         command(Uuid::now_v7(), user),
-        command(operation, user),
+        cancel.clone(),
+        cancel,
         command(operation, user),
     ] {
         platform
-            .publish(DURABLE.filter_subject, body.into())
+            .publish(SUBJECT, body.into())
             .await
             .expect("Platform publishes")
             .await
             .expect("the broker acknowledges Platform");
     }
     let stream = platform
-        .get_stream(DURABLE.stream)
+        .get_stream("ratatoskr_commands")
         .await
         .expect("the stream exists");
     let mut settled = false;
     for _ in 0..100 {
         let info = stream
-            .get_consumer::<jetstream::consumer::pull::Config>(DURABLE.name)
+            .get_consumer::<jetstream::consumer::pull::Config>(DURABLE)
             .await
             .expect("the durable exists")
             .cached_info()
             .clone();
-        settled = info.ack_floor.stream_sequence == 4;
+        settled = info.ack_floor.stream_sequence == 5;
         if settled {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    drop(stop);
-    let summary = task.await.expect("the task ends").expect("the loop stops");
+    tasks
+        .drain(Duration::from_secs(5))
+        .await
+        .expect("the consumer stops");
+    let outcomes: Vec<String> = sqlx::query_scalar(
+        "select outcome from claude_archive.inbox where consumer = $1 order by consumed_at",
+    )
+    .bind(DURABLE)
+    .fetch_all(db.database.pool())
+    .await
+    .expect("the inbox is readable");
     let state: String = sqlx::query_scalar("select state from claude_archive.import_runs")
         .fetch_one(db.database.pool())
         .await
@@ -141,13 +146,8 @@ async fn a_cancel_from_the_commands_stream_ends_the_queued_import() {
     assert_eq!(state, "cancelled");
     assert_eq!(reports, 1, "the repeated command reports nothing again");
     assert_eq!(
-        summary,
-        CancelsSummary {
-            cancelled: 1,
-            recorded: 1,
-            ignored: 1,
-            terminated: 1,
-            retried: 0,
-        }
+        outcomes,
+        ["applied", "applied", "skipped"],
+        "the unknown operation, the cancel once although it came twice, and the second cancel"
     );
 }

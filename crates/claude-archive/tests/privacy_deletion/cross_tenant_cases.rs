@@ -87,9 +87,9 @@ async fn seed_account(
            completed_at)
          values ('{completion}', '{archive}', 'artifact', '{ARTIFACT_PROVIDER_ID}',
                  repeat('{digest}', 32), now());
-         insert into claude_archive.inbox_events
-          (consumer_name, event_id, consumed_at, handler_outcome)
-         values ('knowledge-analysis-completed', '{completion}', now(), 'processed');"
+         insert into claude_archive.inbox (consumer, message_id, subject, outcome)
+         values ('knowledge-analysis-completed', '{completion}',
+                 'evt.knowledge.analysis.completed.v1', 'applied');"
     )))
     .execute(pool)
     .await
@@ -202,7 +202,7 @@ async fn rows_of_b(pool: &sqlx::PgPool) -> (i64, i64, i64) {
         .await,
         count(
             pool,
-            "select count(*) from claude_archive.inbox_events where event_id = $1",
+            "select count(*) from claude_archive.inbox where message_id = $1",
             COMPLETION_B,
         )
         .await,

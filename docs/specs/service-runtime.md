@@ -30,23 +30,52 @@ How the `ratatoskr-claude-archive` process starts, what it reports about its hea
 
 - `/health/live` answers `200` with `{"state":"live","role":"archive"}` while the process runs. It consults no
   dependency.
-- `/health/ready` answers `200` with state `ready`, or `503` with state `not_ready`. Its check list names what
-  failed: `startup`, `drain`, `database`, `blob_store`, `initial_import_worker`, `operation_report_publisher`,
-  `deletion_ack_consumer` and `operation_cancel_consumer`.
-- A configured consumer must be attached to its durable.
-- The import worker must have completed its last pass. A configured publisher must have authenticated authority
-  on its subjects: a failed or denied publication keeps the outbox row and keeps readiness false until a later
-  pass publishes.
+- `/health/ready` answers `200` with state `ready`, or `503` with state `not_ready`. Its check list has `startup`,
+  `drain` and one check for each task. A check that fails has a fixed `reason`.
+
+| Check | Passes while | Reasons of its own |
+|---|---|---|
+| `database` | The last probe answered. One runs every 5 seconds | `unreachable` |
+| `blob_store` | The last probe could write. One runs every 5 seconds | `not_writable` |
+| `initial_import_worker` | The last pass of the import worker succeeded | `import_failed` |
+| `outbox` | The last pass that needed the broker published | `publish_failed` |
+| `bus` | The first connection of the consumers was made | `disconnected` |
+| `ratatoskr_claude_deletion_acks` | The consumer reads its durable | `message_overdue` |
+| `ratatoskr_claude_operation_cancels` | The consumer reads its durable | `message_overdue` |
+
+- Every task can also be `starting`, `restarting` or `stopped`. The last four checks exist only with a configured
+  event bus, and the two consumers only after the first connection.
+- A failed or denied publication keeps the outbox row, and `outbox` fails until a later pass publishes.
 - An undeliverable row and an unanswered tombstone do not change readiness. The backlog is in
   `claude_archive_unacknowledged_tombstones` and
   `claude_archive_oldest_unacknowledged_tombstone_age_seconds` on the operator listener. Both are zero when
   nothing waits.
 
+## Tasks
+
+- `ratatoskr-service-runtime` supervises the tasks. One that fails, returns or panics is logged and starts again after
+  1 second, then after twice as long each time, up to 30 seconds. The process goes on, and readiness is false meanwhile.
+- So a missing or changed durable, a lost broker and an outbox row that can never be published make the process not
+  ready and do not end it. It is ready again when the cause is gone.
+- The two consumers share one connection and take one message at a time. A message is applied in one transaction with
+  its row in `inbox`, so a redelivery changes nothing. Inbox rows are deleted after 8 days.
+- The relay of the outbox is this service's own and not the one of the crate. An erasure needs the stream sequence of
+  every published copy of a fact and has to wait for a publication in flight, and a tombstone is sent again until
+  Knowledge answers. The relay deletes no published row by age. ADR-0012 of `ratatoskr-contracts` records this.
+
+## Shutdown
+
+- After SIGTERM or SIGINT readiness is false at once. The listeners finish the requests in flight, and then the tasks
+  finish their message or their pass. Each of the two steps has `RATATOSKR__LIMITS__SHUTDOWN_TIMEOUT_MS`.
+- A running import is dropped. It is one transaction, so nothing of it stays, and the next start runs it again.
+- The process ends with 0, or with 1 when something did not finish in time.
+
 ## Broker identity
 
 Publication needs a readable NATS NKey seed file and never falls back to an anonymous connection. Without the
 seed path the process does not start or serve the receipt route. A seed file that cannot be read keeps readiness
-false and the outbox rows pending.
+false and the outbox rows pending. The relay reads the seed again after a failed pass. The consumers keep the seed
+of their first connection, so a rotated seed needs a restart.
 
 ## What may be logged
 
@@ -60,6 +89,12 @@ message bodies, titles, filenames or raw provider payloads, or any part of input
 - `deploy/systemd/claude.conf.example` names every key the receipt flow needs, with absolute secret paths and only
   the ports of the workspace table. It loads through `Config::from_environment` and turns the account mapping, the
   event bus URL and the seed path on.
+- `deploy/systemd/ratatoskr-claude.service` runs `/usr/local/bin/ratatoskr-claude-archive` as the user
+  `ratatoskr-claude`, after `check-config`, as a part of `ratatoskr.target`. It reads `/etc/ratatoskr/claude.conf`,
+  writes its log to `/mnt/nvme/ratatoskr/logs/claude.log`, and can write only there and below the blob root, which must
+  exist. The limits of memory and CPU are starting values.
+- `deploy/sysusers.d/ratatoskr-claude.conf` declares that user.
 
 Tests: `crates/claude-archive/tests/config.rs`, `crates/claude-archive/tests/telemetry.rs`,
-`services/claude-archive/tests/admin.rs`, `services/claude-archive/tests/boot.rs`.
+`services/claude-archive/tests/admin.rs`, `services/claude-archive/tests/boot.rs`,
+`services/claude-archive/tests/supervision.rs`, `services/claude-archive/tests/unit_file.rs`.

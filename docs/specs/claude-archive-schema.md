@@ -12,8 +12,10 @@ the root `schema.sql`.
   sources, conversations, messages, message relations, content parts, Artifacts and versions, assets,
   external references, backup-status audits, revisions, tombstones, completeness reports, export
   observations, entity versions, extracted artifacts, portable exports, privacy deletion requests, items and
-  audits, reparse runs, parser migration reports, announced subjects, Knowledge analysis links, and outbox
-  and inbox events.
+  audits, reparse runs, parser migration reports, announced subjects, Knowledge analysis links, outbox events and
+  the inbox.
+- `inbox` is the table of `ratatoskr-service-runtime`, copied without a change. The `outbox_events` table is this
+  service's own.
 - Projects, conversations and Artifacts carry an explicit local backup status.
 
 ## Constraints
@@ -35,4 +37,4 @@ organization reference, a source archive digest or a reference to source content
 Applying the schema holds one advisory-lock key that no other Ratatoskr service uses in the shared database.
 It never waits while another service holds its own keys.
 
-Tests: `crates/claude-archive/tests/schema.rs`.
+Tests: `crates/claude-archive/tests/schema.rs`, `crates/claude-archive/tests/messaging_tables.rs`.

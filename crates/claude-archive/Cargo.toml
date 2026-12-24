@@ -34,6 +34,7 @@ zip.workspace = true
 test-support = ["dep:nkeys"]
 
 [dev-dependencies]
+ratatoskr-service-runtime.workspace = true
 # Self-dependency so integration tests see the test-support module while the
 # default feature set stays clean for every other consumer.
 ratatoskr-claude-archive = { path = ".", features = ["test-support"] }

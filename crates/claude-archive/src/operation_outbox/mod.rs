@@ -378,8 +378,8 @@ impl OutboxError {
         )
     }
 
-    /// Whether retrying can never help: the row itself is wrong, so the worker must stop and the
-    /// service must exit instead of reporting ready while it cannot publish.
+    /// Whether retrying can never help: the row itself is wrong, so the pass ends and the
+    /// readiness of the service is withdrawn while the row is there.
     #[must_use]
     pub const fn is_fatal(&self) -> bool {
         matches!(

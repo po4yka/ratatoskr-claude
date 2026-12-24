@@ -608,8 +608,8 @@ async fn add_delivery_rows(
     push_ids(inventory, DeletionItemKind::AnalysisLink, &analysis_rows);
 
     let inbox_rows: Vec<Uuid> = sqlx::query_scalar(
-        "select i.event_id from claude_archive.inbox_events i
-         where i.event_id = any($1) order by i.event_id",
+        "select distinct message_id from claude_archive.inbox
+         where message_id = any($1) order by message_id",
     )
     .bind(&analysis_rows)
     .fetch_all(&mut **transaction)

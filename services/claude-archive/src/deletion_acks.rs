@@ -2,89 +2,47 @@
 //!
 //! Knowledge answers every applied or refused `ai_archive.subject.tombstoned.v1` with
 //! `knowledge.deletion.acknowledged.v1`, and the pump publishes the tombstone again until that
-//! answer arrives. The durable `ratatoskr_claude_deletion_acks` is provisioned by Edge on the
-//! events stream; this consumer only verifies it, and an acknowledgement that names no tombstone of
-//! this service is acknowledged to the broker and ignored.
+//! answer arrives. An acknowledgement that names no tombstone of this service changes nothing.
 
-use std::future::Future;
-
-use async_nats::jetstream::AckKind;
 use ratatoskr_claude_archive::deletion_ack::{self, Acknowledgement};
+use ratatoskr_service_runtime::{BoxError, ConsumerSpec, Handler, Incoming, Outcome};
+use sqlx::PgTransaction;
 
-use crate::durable::{Durable, DurableError, DurableSpec, Handler, NAK_DELAY, consume};
+use crate::workers::ACK_WAIT;
 
 /// The durable that Edge provisions for this consumer (XR-021 CONTRACTS.md R5-11 rule 3).
-pub const DURABLE: DurableSpec = DurableSpec {
-    stream: "ratatoskr_events",
-    name: "ratatoskr_claude_deletion_acks",
-    filter_subject: "evt.knowledge.deletion.acknowledged.v1",
-};
+pub const DURABLE: &str = "ratatoskr_claude_deletion_acks";
+/// The only subject of the durable.
+pub const SUBJECT: &str = "evt.knowledge.deletion.acknowledged.v1";
 
-/// Totals from one consumer session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct AcksSummary {
-    /// Acknowledgements that ended the resend of one of this service's tombstones.
-    pub recorded: u64,
-    /// Acknowledgements for no tombstone of this service, or repeating one already recorded.
-    pub ignored: u64,
-    /// Messages that could never be valid and were terminated.
-    pub terminated: u64,
-    /// Messages left for redelivery after a database failure.
-    pub retried: u64,
+/// The durable as Edge provisions it.
+#[must_use]
+pub fn consumer() -> ConsumerSpec {
+    ConsumerSpec::new("ratatoskr_events", DURABLE, [SUBJECT], ACK_WAIT)
 }
 
-struct Acks<'a> {
-    pool: &'a sqlx::PgPool,
-    summary: AcksSummary,
-}
+/// Records an acknowledgement on the tombstone that it names.
+#[derive(Debug, Clone, Copy)]
+pub struct AckHandler;
 
-impl Handler for Acks<'_> {
-    async fn handle(&mut self, payload: &[u8]) -> AckKind {
-        let acknowledgement = match deletion_ack::decode(payload) {
+impl Handler for AckHandler {
+    async fn handle(
+        &self,
+        transaction: &mut PgTransaction<'_>,
+        message: &Incoming,
+    ) -> Result<Outcome, BoxError> {
+        let acknowledgement = match deletion_ack::decode(&message.payload) {
             Ok(acknowledgement) => acknowledgement,
             Err(rejection) => {
                 tracing::warn!(class = %rejection, "terminating a deletion acknowledgement");
-                self.summary.terminated += 1;
-                return AckKind::Term;
+                return Ok(Outcome::Rejected);
             }
         };
-        match deletion_ack::acknowledge(self.pool, &acknowledgement).await {
-            Ok(Acknowledgement::Recorded) => {
-                self.summary.recorded += 1;
-                AckKind::Ack
-            }
-            Ok(Acknowledgement::AlreadyRecorded | Acknowledgement::Unknown) => {
-                self.summary.ignored += 1;
-                AckKind::Ack
-            }
-            Err(_) => {
-                self.summary.retried += 1;
-                tracing::error!("leaving a deletion acknowledgement for redelivery");
-                AckKind::Nak(Some(NAK_DELAY))
-            }
-        }
+        Ok(
+            match deletion_ack::acknowledge(transaction, &acknowledgement).await? {
+                Acknowledgement::Recorded => Outcome::Applied,
+                Acknowledgement::AlreadyRecorded | Acknowledgement::Unknown => Outcome::Skipped,
+            },
+        )
     }
-}
-
-/// Runs the pull loop until `shutdown` resolves.
-///
-/// An acknowledgement is acknowledged to the broker after its outcome is committed, or when it
-/// names no tombstone of this service. A message that can never be valid is terminated, and a
-/// database failure is redelivered after a short delay (XR-021 CONTRACTS.md S02 rule 7).
-///
-/// # Errors
-///
-/// [`DurableError`] when the durable was deleted or the message stream ended without a shutdown
-/// request.
-pub async fn consume_deletion_acks(
-    consumer: &Durable,
-    pool: &sqlx::PgPool,
-    shutdown: impl Future<Output = ()> + Send,
-) -> Result<AcksSummary, DurableError> {
-    let mut handler = Acks {
-        pool,
-        summary: AcksSummary::default(),
-    };
-    consume(consumer, shutdown, &mut handler).await?;
-    Ok(handler.summary)
 }

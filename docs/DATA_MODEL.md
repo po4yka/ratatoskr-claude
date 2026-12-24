@@ -10,7 +10,7 @@
   `content_parts`, `artifacts`, `artifact_versions`, `assets`, `external_references`;
 - evidence and history: `revisions`, `export_observations`, `entity_versions`, `extracted_artifacts`,
   `completeness_reports`, `backup_status_audits`, `tombstones`;
-- delivery: `outbox_events`, `announced_subjects`, `knowledge_analysis_links`, `inbox_events`;
+- delivery: `outbox_events`, `announced_subjects`, `knowledge_analysis_links`, `inbox`;
 - operator work: `portable_exports`, `privacy_deletion_requests`, `privacy_deletion_items`,
   `privacy_deletion_audits`, `reparse_runs`, `parser_migration_reports`.
 

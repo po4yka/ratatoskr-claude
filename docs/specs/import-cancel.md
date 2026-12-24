@@ -46,8 +46,8 @@ with a [privacy deletion](privacy-deletion.md).
   durable, and this service only checks it.
 - A message is acknowledged after the request is stored. One that is no command envelope, has another type or
   producer, names no owner or has no valid payload is terminated. After a database failure it comes again after 2
-  seconds.
-- Until the durable exists the readiness check `operation_cancel_consumer` fails. When the consumer stops, the process
-  ends with an error.
+  seconds. The same command that comes twice is applied once.
+- Until the durable exists, and while the consumer is down, the readiness check
+  `ratatoskr_claude_operation_cancels` fails ([service runtime](service-runtime.md)).
 
 Tests: `crates/claude-archive/tests/operation_cancel.rs`, `services/claude-archive/tests/operation_cancel_broker.rs`.
