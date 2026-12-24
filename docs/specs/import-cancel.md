@@ -22,6 +22,8 @@ with a [privacy deletion](privacy-deletion.md).
 | The operation belongs to another user | Nothing changes. A warning without ids is logged |
 | Another operation waits for the same import | Only the cancelled operation ends. The import goes on for the other one |
 
+- The last look and the commit are one step for a cancel: one that comes after the look waits for the commit, and then
+  the import has ended.
 - The operation is reported `cancelled` once, with no result and no error. A repeated command changes nothing.
 - The import of a [synthetic export](consumer-export-projection-parser.md) looks for a cancel only before it commits.
 - A record that has started is finished first, so the size of a conversation sets the delay. A conversation of 65 MiB

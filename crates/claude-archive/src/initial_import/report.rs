@@ -62,13 +62,7 @@ async fn report_failed_operations_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     run_id: Uuid,
 ) -> Result<(), ReparseError> {
-    let operations: Vec<Uuid> = sqlx::query_scalar(
-        "select operation_id from claude_archive.platform_operation_imports
-         where import_run_id=$1 and reported_at is null order by operation_id for update",
-    )
-    .bind(run_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let operations = lock_unreported(tx, run_id).await?;
     for operation_id in operations {
         let report: OperationReported = serde_json::from_value(serde_json::json!({
             "operation_id": operation_id,
@@ -249,33 +243,40 @@ pub(super) async fn load_summary(
 pub(super) async fn enqueue_reports(
     pool: &PgPool,
     run_id: Uuid,
-    export_id: Uuid,
     archive_id: Uuid,
     summary: ImportSummary,
 ) -> Result<(), ReparseError> {
     let mut tx = pool.begin().await?;
-    enqueue_reports_in(&mut tx, run_id, export_id, archive_id, summary).await?;
+    let operations = lock_unreported(&mut tx, run_id).await?;
+    report_operations(&mut tx, &operations, archive_id, summary).await?;
     tx.commit().await?;
     Ok(())
 }
 
-pub(super) async fn enqueue_reports_in(
+/// Locks the operations of a run that were not reported yet.
+pub(super) async fn lock_unreported(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     run_id: Uuid,
-    _export_id: Uuid,
-    archive_id: Uuid,
-    summary: ImportSummary,
-) -> Result<(), ReparseError> {
-    let operations: Vec<Uuid> = sqlx::query_scalar(
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
         "select operation_id from claude_archive.platform_operation_imports
          where import_run_id=$1 and reported_at is null order by operation_id for update",
     )
     .bind(run_id)
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+}
+
+/// Reports the result of an import to `operations`, which the caller has locked.
+pub(super) async fn report_operations(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    operations: &[Uuid],
+    archive_id: Uuid,
+    summary: ImportSummary,
+) -> Result<(), ReparseError> {
     for operation_id in operations {
-        let report = operation_report(operation_id, archive_id, summary)?;
-        enqueue_report(tx, operation_id, &report).await?;
+        let report = operation_report(*operation_id, archive_id, summary)?;
+        enqueue_report(tx, *operation_id, &report).await?;
     }
     Ok(())
 }
