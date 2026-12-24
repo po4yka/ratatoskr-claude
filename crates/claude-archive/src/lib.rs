@@ -30,6 +30,7 @@ pub mod import_state;
 mod initial_import;
 mod initial_projection;
 pub mod knowledge_link;
+pub mod operation_cancel;
 pub mod operation_outbox;
 pub mod parser_migration;
 pub mod parser_registry;

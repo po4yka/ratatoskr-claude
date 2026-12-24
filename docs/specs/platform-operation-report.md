@@ -19,6 +19,7 @@ archive from a completely imported one.
 | Not complete | `partially_succeeded` | Exactly one `ai_archive.import.incomplete` warning, no error |
 | A fact was over the size limit | `partially_succeeded` | `ai_archive.facts.too_large`, plus the incomplete warning at most once when it is also incomplete |
 | Failed | `failed` | Error `claude.archive.invalid`, not retryable |
+| [Cancelled](import-cancel.md) | `cancelled` | No result, no warning, no error |
 
 Every report passes the contract validation, `OperationReported::validate()`.
 

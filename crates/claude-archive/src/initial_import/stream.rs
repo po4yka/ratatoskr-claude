@@ -28,6 +28,8 @@ struct Tally {
     /// The codes of the knowledge files, each once.
     warnings: Vec<CompletenessWarning>,
     unconfirmed_parts: Vec<String>,
+    /// The digests of every blob the import stored or found.
+    blobs: std::collections::BTreeSet<String>,
 }
 
 impl InitialImportWorker {
@@ -56,11 +58,25 @@ impl InitialImportWorker {
         }
         let mut plan = ReparsePlan::for_record(input.account_id, input.export_id, target, raw);
         let mut tally = Tally::default();
-        while let Some(item) = stream
-            .next()
-            .await
-            .map_err(|error| ImportFailure::Prepare(error.into()))?
-        {
+        loop {
+            if self
+                .is_abandoned(&mut tx, run_id, input.account_id)
+                .await
+                .map_err(persist)?
+            {
+                tx.rollback().await.map_err(persist)?;
+                return self
+                    .discard(tally.blobs)
+                    .await
+                    .map_err(ImportFailure::Persist);
+            }
+            let Some(item) = stream
+                .next()
+                .await
+                .map_err(|error| ImportFailure::Prepare(error.into()))?
+            else {
+                break;
+            };
             match item {
                 Item::Manifest(parts) => self
                     .confirm_parts(&mut tx, input.account_id, parts, &mut tally)
@@ -107,7 +123,10 @@ impl InitialImportWorker {
         let Fragment { parsed, findings } = fragment;
         plan.parsed = parsed;
         let mut savepoint = tx.begin().await?;
-        match self.store_parsed(&mut savepoint, archive_id, plan).await {
+        match self
+            .store_parsed(&mut savepoint, archive_id, plan, &mut tally.blobs)
+            .await
+        {
             Ok(report) => {
                 savepoint.commit().await?;
                 add_counts(&mut tally.counts, &findings);
@@ -137,6 +156,7 @@ impl InitialImportWorker {
         tx: &mut Transaction<'_, Postgres>,
         archive_id: Uuid,
         plan: &mut ReparsePlan,
+        blobs: &mut std::collections::BTreeSet<String>,
     ) -> Result<ArchiveCompletenessReport, ReparseError> {
         let mut artifacts = crate::ArtifactReconciler::new(&self.blobs)
             .reconcile(std::slice::from_ref(&plan.parsed))?;
@@ -167,11 +187,9 @@ impl InitialImportWorker {
             .map(|file| ingestor.ingest(file))
             .collect::<Result<Vec<_>, _>>()
             .map_err(ReparseError::KnowledgeIngest)?;
-        crate::blob_protocol::confirm(
-            &self.blobs,
-            &referenced_blobs(&artifacts, &outcomes),
-            &staged_bytes(&plan.parsed),
-        )?;
+        let references = referenced_blobs(&artifacts, &outcomes);
+        blobs.extend(references.iter().map(|blob| blob.digest_hex.clone()));
+        crate::blob_protocol::confirm(&self.blobs, &references, &staged_bytes(&plan.parsed))?;
         let current = match plan.parsed.conversations.first() {
             Some(conversation) => {
                 current_conversation(
@@ -331,7 +349,9 @@ impl InitialImportWorker {
             summary_from(&report).with_omitted(omitted),
         )
         .await?;
-        tx.commit().await?;
+        if self.commit_or_stop(tx, run_id, input.account_id).await? {
+            self.discard(tally.blobs).await?;
+        }
         Ok(())
     }
 }
@@ -355,7 +375,7 @@ async fn lock_run(
     .await?;
     Ok(!matches!(
         state.as_str(),
-        "completed" | "partial" | "failed"
+        "completed" | "partial" | "failed" | "cancelled"
     ))
 }
 

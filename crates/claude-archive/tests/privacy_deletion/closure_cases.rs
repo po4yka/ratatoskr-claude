@@ -630,6 +630,14 @@ async fn tenant_scope_deletes_reparse_runs_and_platform_imports() {
     let store = BlobStore::open(&root).expect("the blob store opens");
     let db = TestDatabase::create().await.expect("a disposable database");
     let fixture = seed_dependents(db.database.pool(), &store).await;
+    sqlx::query(
+        "insert into claude_archive.operation_cancels (operation_id, tenant_ref) values ($1, $2)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(TENANT)
+    .execute(db.database.pool())
+    .await
+    .expect("a cancel that waits for its archive inserts");
     let request = Uuid::parse_str("b6000000-0000-0000-0000-0000000000b7").expect("request UUID");
     PrivacyDeletionPlanner::new(db.database.pool().clone())
         .plan_tenant(&TenantDeletionPlanRequest {
@@ -657,6 +665,10 @@ async fn tenant_scope_deletes_reparse_runs_and_platform_imports() {
         )
         .await;
     let remaining = dependents_remaining(db.database.pool()).await;
+    let cancels: i64 = sqlx::query_scalar("select count(*) from claude_archive.operation_cancels")
+        .fetch_one(db.database.pool())
+        .await
+        .expect("the cancels are readable");
     db.cleanup().await.expect("cleanup succeeds");
     remove(&root);
 
@@ -665,6 +677,7 @@ async fn tenant_scope_deletes_reparse_runs_and_platform_imports() {
         remaining.iter().all(|(_, count)| *count == 0),
         "nothing of the tenant remains: {remaining:?}"
     );
+    assert_eq!(cancels, 0, "nor a cancel that waits");
 }
 
 #[tokio::test]

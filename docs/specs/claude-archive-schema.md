@@ -8,7 +8,7 @@ the root `schema.sql`.
 - `schema.sql` creates the whole schema on an empty database. It depends on no earlier state. A change edits
   the file in place; there is no migration tooling. Applying it again to the same database changes nothing.
 - Every object and every foreign key stays inside `claude_archive`.
-- It holds accounts, organizations, exports, import runs, Platform operation bindings, projects, project
+- It holds accounts, organizations, exports, import runs, Platform operation bindings, operation cancels, projects, project
   sources, conversations, messages, message relations, content parts, Artifacts and versions, assets,
   external references, backup-status audits, revisions, tombstones, completeness reports, export
   observations, entity versions, extracted artifacts, portable exports, privacy deletion requests, items and

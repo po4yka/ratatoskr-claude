@@ -25,12 +25,14 @@ use ratatoskr_claude_archive::{
 };
 use ratatoskr_claude_archive_service::RuntimeState;
 use ratatoskr_claude_archive_service::deletion_acks;
+use ratatoskr_claude_archive_service::durable::{Durable, DurableError, DurableSpec};
 use ratatoskr_claude_archive_service::lifecycle_commands::{
     LifecycleCommandResult, ParserMigrateExecution, PortableExportExecution,
     PrivacyDeleteExecuteExecution, PrivacyDeletePlanExecution, ReparseExecution,
     run_parser_migrate_command, run_portable_export_command, run_privacy_delete_execute_command,
     run_privacy_delete_plan_command, run_reparse_command,
 };
+use ratatoskr_claude_archive_service::operation_cancels;
 use ratatoskr_claude_archive_service::operator_commands::OperatorContext;
 use secrecy::ExposeSecret as _;
 
@@ -43,8 +45,8 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 /// Terminal reports are retried gently; each pass has its own finite broker cap.
 const OPERATION_REPORT_INTERVAL: Duration = Duration::from_secs(2);
 const INITIAL_IMPORT_INTERVAL: Duration = Duration::from_millis(250);
-/// How long the acknowledgement consumer waits before it looks for its durable again.
-const DELETION_ACK_ATTACH_RETRY: Duration = Duration::from_secs(2);
+/// How long a consumer waits before it looks for its durable again.
+const ATTACH_RETRY: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("check-config") {
@@ -303,6 +305,8 @@ struct Background {
     reporter_stopped: Option<tokio::sync::oneshot::Receiver<()>>,
     ack_consumer: Option<tokio::task::JoinHandle<()>>,
     ack_consumer_stopped: Option<tokio::sync::oneshot::Receiver<()>>,
+    cancel_consumer: Option<tokio::task::JoinHandle<()>>,
+    cancel_consumer_stopped: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 fn start_background(
@@ -314,8 +318,20 @@ fn start_background(
     let prober = spawn_probers(database.clone(), blob_store.clone(), Arc::clone(runtime));
     let (operation_reporter, reporter_stopped) =
         start_operation_reporter(config, database, Arc::clone(runtime)).unzip();
-    let (ack_consumer, ack_consumer_stopped) =
-        start_deletion_ack_consumer(config, database, Arc::clone(runtime)).unzip();
+    let (ack_consumer, ack_consumer_stopped) = start_consumer(
+        Consumer::DeletionAcks,
+        config,
+        database,
+        Arc::clone(runtime),
+    )
+    .unzip();
+    let (cancel_consumer, cancel_consumer_stopped) = start_consumer(
+        Consumer::OperationCancels,
+        config,
+        database,
+        Arc::clone(runtime),
+    )
+    .unzip();
     let initial_importer = start_initial_importer(
         database,
         blob_store,
@@ -331,6 +347,8 @@ fn start_background(
         reporter_stopped,
         ack_consumer,
         ack_consumer_stopped,
+        cancel_consumer,
+        cancel_consumer_stopped,
     })
 }
 
@@ -348,15 +366,22 @@ impl Background {
             () = publisher_stopped(self.ack_consumer_stopped.take()) => {
                 "the deletion acknowledgement consumer stopped"
             }
+            () = publisher_stopped(self.cancel_consumer_stopped.take()) => {
+                "the cancel consumer stopped"
+            }
         }
     }
 
     fn abort(&self) {
         self.prober.abort();
         self.initial_importer.abort();
-        for task in [&self.operation_reporter, &self.ack_consumer]
-            .into_iter()
-            .flatten()
+        for task in [
+            &self.operation_reporter,
+            &self.ack_consumer,
+            &self.cancel_consumer,
+        ]
+        .into_iter()
+        .flatten()
         {
             task.abort();
         }
@@ -469,14 +494,54 @@ fn start_operation_reporter(
     Some((handle, stopped_receiver))
 }
 
-/// Attaches to the Edge-provisioned durable of Knowledge's deletion acknowledgements and consumes
-/// it until the process ends (XR-021 CONTRACTS.md R5-11).
+/// The consumers of the two durables that Edge provisions for this service.
+#[derive(Debug, Clone, Copy)]
+enum Consumer {
+    DeletionAcks,
+    OperationCancels,
+}
+
+impl Consumer {
+    const fn durable(self) -> DurableSpec {
+        match self {
+            Self::DeletionAcks => deletion_acks::DURABLE,
+            Self::OperationCancels => operation_cancels::DURABLE,
+        }
+    }
+
+    fn set_ready(self, runtime: &RuntimeState, ready: bool) {
+        match self {
+            Self::DeletionAcks => runtime.set_deletion_ack_consumer_ready(ready),
+            Self::OperationCancels => runtime.set_operation_cancel_consumer_ready(ready),
+        }
+    }
+
+    async fn run(
+        self,
+        durable: &Durable,
+        pool: &sqlx::PgPool,
+        users: &PlatformUsers,
+    ) -> Result<(), DurableError> {
+        let forever = std::future::pending();
+        match self {
+            Self::DeletionAcks => deletion_acks::consume_deletion_acks(durable, pool, forever)
+                .await
+                .map(drop),
+            Self::OperationCancels => {
+                operation_cancels::consume_operation_cancels(durable, pool, users, forever)
+                    .await
+                    .map(drop)
+            }
+        }
+    }
+}
+
+/// Starts one consumer when the event bus is configured.
 ///
-/// Until the durable is found and matches its spec the consumer reports itself not attached and
-/// tries again, because Edge may start after this service. Once attached, the task ends only when
-/// its stream breaks; the process then exits non-zero instead of serving as ready while
-/// acknowledgements go unread (S02 rule 5).
-fn start_deletion_ack_consumer(
+/// It looks for its durable until Edge has provisioned it, and is unready until then. When it stops
+/// the receiver resolves and the process ends.
+fn start_consumer(
+    consumer: Consumer,
     config: &Config,
     database: &Database,
     runtime: Arc<RuntimeState>,
@@ -489,43 +554,42 @@ fn start_deletion_ack_consumer(
         .event_bus_url
         .as_ref()
         .zip(config.receipt.event_bus_nkey_seed_path.as_ref())?;
-    runtime.set_deletion_ack_consumer_ready(false);
+    consumer.set_ready(&runtime, false);
     let (stopped, stopped_receiver) = tokio::sync::oneshot::channel();
     let endpoint = endpoint.expose_secret().to_owned();
     let nkey_seed_path = nkey_seed_path.clone();
     let pool = database.pool().clone();
+    let users = PlatformUsers::new(&config.receipt.platform_accounts);
     let handle = tokio::spawn(async move {
-        let consumer = loop {
-            match attach_deletion_ack_consumer(&endpoint, &nkey_seed_path).await {
-                Ok(consumer) => break consumer,
+        let name = consumer.durable().name;
+        let durable = loop {
+            match attach(consumer.durable(), &endpoint, &nkey_seed_path).await {
+                Ok(durable) => break durable,
                 Err(error) => {
-                    tracing::warn!(%error, "the deletion acknowledgement durable is not usable yet");
-                    tokio::time::sleep(DELETION_ACK_ATTACH_RETRY).await;
+                    tracing::warn!(durable = name, %error, "a durable is not usable yet");
+                    tokio::time::sleep(ATTACH_RETRY).await;
                 }
             }
         };
-        runtime.set_deletion_ack_consumer_ready(true);
-        let error = deletion_acks::consume_deletion_acks(&consumer, &pool, std::future::pending())
-            .await
-            .err();
-        runtime.set_deletion_ack_consumer_ready(false);
-        tracing::error!(
-            ?error,
-            "the deletion acknowledgement consumer cannot continue"
-        );
+        consumer.set_ready(&runtime, true);
+        let error = consumer.run(&durable, &pool, &users).await.err();
+        consumer.set_ready(&runtime, false);
+        tracing::error!(durable = name, ?error, "a consumer cannot continue");
         let _ignored = stopped.send(());
     });
     Some((handle, stopped_receiver))
 }
 
-async fn attach_deletion_ack_consumer(
+async fn attach(
+    durable: DurableSpec,
     endpoint: &str,
     nkey_seed_path: &std::path::Path,
-) -> Result<deletion_acks::AckConsumer, String> {
+) -> Result<Durable, String> {
     let client = ratatoskr_claude_archive::connect_event_bus(endpoint, nkey_seed_path)
         .await
         .map_err(|error| error.to_string())?;
-    deletion_acks::attach(&async_nats::jetstream::new(client))
+    durable
+        .attach(&async_nats::jetstream::new(client))
         .await
         .map_err(|error| error.to_string())
 }

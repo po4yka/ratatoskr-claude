@@ -291,6 +291,36 @@ impl Broker {
         Ok(())
     }
 
+    /// Creates the commands stream and one durable on it, as Edge does.
+    ///
+    /// # Errors
+    ///
+    /// When the setup user cannot connect or the stream or consumer cannot be created.
+    pub async fn provision_command_durable(
+        &self,
+        durable: &str,
+        filter_subject: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let client = self.admin_client().await?;
+        async_nats::jetstream::new(client.clone())
+            .get_or_create_stream(async_nats::jetstream::stream::Config {
+                name: "ratatoskr_commands".to_owned(),
+                subjects: vec!["cmd.>".to_owned()],
+                ..Default::default()
+            })
+            .await?
+            .create_consumer(async_nats::jetstream::consumer::pull::Config {
+                durable_name: Some(durable.to_owned()),
+                filter_subject: filter_subject.to_owned(),
+                ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+                ack_wait: Duration::from_secs(30),
+                ..Default::default()
+            })
+            .await?;
+        client.drain().await?;
+        Ok(())
+    }
+
     /// Creates the stream the archive facts are published into, as Edge does.
     ///
     /// # Errors

@@ -514,7 +514,7 @@ async fn duplicate_of(
          where e.archive_hash = $1
            and e.account_ref is not distinct from $2
            and e.organization_ref is not distinct from $3
-         order by r.started_at limit 1",
+         order by r.state = 'cancelled', r.started_at limit 1",
     )
     .bind(digest_bytes)
     .bind(account_ref)

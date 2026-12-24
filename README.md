@@ -313,7 +313,7 @@ Knowledge cannot mutate the source archive and never receives Claude credentials
 
 ## Commands and events
 
-The service publishes the nine `evt.` subjects and the one `cmd.` subject that `deploy/nats/identity.conf` allows: the operation report, the eight `ai_archive.*` facts and `platform.stream_erasure.requested.v1`. It consumes `knowledge.deletion.acknowledged.v1`. An import starts from the Platform receipt, not from a bus command, and no Compliance command or event exists.
+The service publishes the nine `evt.` subjects and the one `cmd.` subject that `deploy/nats/identity.conf` allows: the operation report, the eight `ai_archive.*` facts and `platform.stream_erasure.requested.v1`. It consumes `knowledge.deletion.acknowledged.v1` and `platform.operation.cancel_requested.v1`, which stops an import ([spec](docs/specs/import-cancel.md)). An import starts from the Platform receipt, not from a bus command, and no Compliance command or event exists.
 
 Archive hashes and provider identities make import replay idempotent.
 

@@ -9,7 +9,7 @@ mod report;
 mod stream;
 
 use crate::contract_projection::{ImportProjection, ReportView};
-use crate::import_artifacts::{persist_artifacts, register_blobs};
+use crate::import_artifacts::{persist_artifacts, referenced_blobs, register_blobs};
 use crate::initial_projection::persist_initial_projection;
 use crate::reparse::{
     ReparseError, ReparsePlan, compare, current_projection, decode_hex, encode_hex,
@@ -19,6 +19,7 @@ use crate::{
     ArchiveInspector, BlobRef, BlobStore, DigestAlgorithm, Limits, MediaType, ParserCapability,
     ParserExecutionInput, ParserIdentity, ParserRegistry, PlatformUsers,
 };
+pub(crate) use report::report_cancelled;
 use report::{
     completeness_status, enqueue_reports, enqueue_reports_in, load_summary, mark_permanent_failure,
     report_failed_operations, summary_from,
@@ -113,6 +114,11 @@ impl InitialImportWorker {
             String,
             String,
         );
+        if crate::operation_cancel::settle_next(&self.pool, &self.platform_users).await?
+            || crate::operation_cancel::restart_cancelled(&self.pool).await?
+        {
+            return Ok(1);
+        }
         let row: Option<PendingRow> = sqlx::query_as(
             "select r.run_id,e.export_id,e.ai_archive_id,e.account_ref,e.blob_ref,e.archive_hash,
                     e.byte_size,e.acquisition,r.state
@@ -351,7 +357,10 @@ impl InitialImportWorker {
         .bind(run_id)
         .fetch_one(&mut *tx)
         .await?;
-        if matches!(current_state.as_str(), "completed" | "partial") {
+        if matches!(
+            current_state.as_str(),
+            "completed" | "partial" | "failed" | "cancelled"
+        ) {
             tx.rollback().await?;
             return Ok(());
         }
@@ -401,7 +410,58 @@ impl InitialImportWorker {
             summary.with_omitted(omitted),
         )
         .await?;
+        if self
+            .commit_or_stop(tx, run_id, prepared.plan.tenant_id)
+            .await?
+        {
+            let mut stored: std::collections::BTreeSet<String> =
+                referenced_blobs(&prepared.artifacts, &prepared.knowledge_outcomes)
+                    .into_iter()
+                    .map(|blob| blob.digest_hex.clone())
+                    .collect();
+            stored.insert(prepared.evidence_ref.digest_hex.clone());
+            self.discard(stored).await?;
+        }
+        Ok(())
+    }
+}
+
+impl InitialImportWorker {
+    /// Commits a finished import, or rolls it back when its last operation was cancelled meanwhile.
+    ///
+    /// Returns whether it was rolled back.
+    async fn commit_or_stop(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        run_id: Uuid,
+        account_id: Uuid,
+    ) -> Result<bool, ReparseError> {
+        if self.is_abandoned(&mut tx, run_id, account_id).await? {
+            tx.rollback().await?;
+            return Ok(true);
+        }
         tx.commit().await?;
+        Ok(false)
+    }
+
+    async fn is_abandoned(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        run_id: Uuid,
+        account_id: Uuid,
+    ) -> Result<bool, sqlx::Error> {
+        let owner = self.platform_users.tenant_ref_of(account_id);
+        crate::operation_cancel::is_abandoned(tx, run_id, owner.as_deref()).await
+    }
+
+    /// Erases what a stopped import stored, unless a row names it, and ends the cancelled run.
+    async fn discard(
+        &self,
+        stored: std::collections::BTreeSet<String>,
+    ) -> Result<(), ReparseError> {
+        crate::blob_protocol::erase_unreferenced(&self.pool, &self.blobs, stored).await?;
+        while crate::operation_cancel::settle_next(&self.pool, &self.platform_users).await? {}
+        tracing::info!("a cancelled import was stopped");
         Ok(())
     }
 }

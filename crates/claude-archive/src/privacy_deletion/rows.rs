@@ -243,6 +243,7 @@ async fn delete_tenant_lifecycle_rows(
         "delete from claude_archive.reparse_runs where tenant_ref = any($1)",
         "delete from claude_archive.parser_migration_reports where tenant_ref = any($1)",
         "delete from claude_archive.portable_exports where tenant_ref = any($1)",
+        "delete from claude_archive.operation_cancels where tenant_ref = any($1)",
     ] {
         sqlx::query(query)
             .bind(&spellings)

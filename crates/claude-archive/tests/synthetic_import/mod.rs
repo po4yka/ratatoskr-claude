@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use ratatoskr_claude_archive::test_support::TestDatabase;
 use ratatoskr_claude_archive::{
-    AcquisitionMode, ArchiveIdentity, BlobStore, InitialImportWorker, Limits, ParserRegistry,
-    PlatformOperation, PlatformUsers, TenantClaim,
+    AcquisitionMode, ArchiveIdentity, BlobStore, Database, InitialImportWorker, Limits,
+    ParserRegistry, PlatformOperation, PlatformUsers, TenantClaim,
 };
 use uuid::Uuid;
 
@@ -99,6 +99,17 @@ pub(crate) async fn account(db: &TestDatabase) -> Uuid {
 }
 
 pub(crate) async fn receive(db: &TestDatabase, store: &BlobStore, account: Uuid, archive: &[u8]) {
+    receive_for(db, store, account, archive, Uuid::now_v7()).await;
+}
+
+/// Receives `archive` for the Platform operation `operation_id`.
+pub(crate) async fn receive_for(
+    db: &TestDatabase,
+    store: &BlobStore,
+    account: Uuid,
+    archive: &[u8],
+    operation_id: Uuid,
+) {
     ratatoskr_claude_archive::receipt::receive_platform_operation_archive(
         &db.database,
         store,
@@ -113,9 +124,7 @@ pub(crate) async fn receive(db: &TestDatabase, store: &BlobStore, account: Uuid,
             sha256: ratatoskr_claude_archive::test_support::sha256_hex(archive),
             byte_size: u64::try_from(archive.len()).expect("the fixture length fits"),
         },
-        PlatformOperation {
-            operation_id: Uuid::now_v7(),
-        },
+        PlatformOperation { operation_id },
     )
     .await
     .expect("the archive is received");
@@ -126,8 +135,16 @@ pub(crate) fn worker(
     store: &BlobStore,
     users: PlatformUsers,
 ) -> InitialImportWorker {
+    worker_on(&db.database, store, users)
+}
+
+pub(crate) fn worker_on(
+    database: &Database,
+    store: &BlobStore,
+    users: PlatformUsers,
+) -> InitialImportWorker {
     InitialImportWorker::new(
-        db.database.pool().clone(),
+        database.pool().clone(),
         store.clone(),
         Arc::new(ParserRegistry::runtime().expect("the runtime registry is valid")),
         limits(),

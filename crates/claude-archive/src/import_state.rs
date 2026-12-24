@@ -39,6 +39,8 @@ pub enum ImportState {
     Failed,
     /// Terminal: the run was set aside pending human decision.
     Quarantined,
+    /// Terminal: every operation that waited for the run was cancelled, and nothing of it stayed.
+    Cancelled,
 }
 
 impl ImportState {
@@ -59,6 +61,7 @@ impl ImportState {
             Self::Partial => "partial",
             Self::Failed => "failed",
             Self::Quarantined => "quarantined",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -79,6 +82,7 @@ impl ImportState {
             "partial" => Self::Partial,
             "failed" => Self::Failed,
             "quarantined" => Self::Quarantined,
+            "cancelled" => Self::Cancelled,
             _ => return None,
         };
         Some(state)
@@ -91,56 +95,74 @@ impl ImportState {
     #[must_use]
     pub const fn successors(self) -> &'static [Self] {
         match self {
-            Self::Received => &[Self::Stored, Self::Partial, Self::Failed, Self::Quarantined],
+            Self::Received => &[
+                Self::Stored,
+                Self::Partial,
+                Self::Failed,
+                Self::Quarantined,
+                Self::Cancelled,
+            ],
             Self::Stored => &[
                 Self::Inspecting,
                 Self::Partial,
                 Self::Failed,
                 Self::Quarantined,
+                Self::Cancelled,
             ],
             Self::Inspecting => &[
                 Self::SchemaDetected,
                 Self::Partial,
                 Self::Failed,
                 Self::Quarantined,
+                Self::Cancelled,
             ],
             Self::SchemaDetected => &[
                 Self::Extracting,
                 Self::Partial,
                 Self::Failed,
                 Self::Quarantined,
+                Self::Cancelled,
             ],
             Self::Extracting => &[
                 Self::Staging,
                 Self::Partial,
                 Self::Failed,
                 Self::Quarantined,
+                Self::Cancelled,
             ],
             Self::Staging => &[
                 Self::Validating,
                 Self::Partial,
                 Self::Failed,
                 Self::Quarantined,
+                Self::Cancelled,
             ],
             Self::Validating => &[
                 Self::Reconciling,
                 Self::Partial,
                 Self::Failed,
                 Self::Quarantined,
+                Self::Cancelled,
             ],
             Self::Reconciling => &[
                 Self::Publishing,
                 Self::Partial,
                 Self::Failed,
                 Self::Quarantined,
+                Self::Cancelled,
             ],
             Self::Publishing => &[
                 Self::Completed,
                 Self::Partial,
                 Self::Failed,
                 Self::Quarantined,
+                Self::Cancelled,
             ],
-            Self::Completed | Self::Partial | Self::Failed | Self::Quarantined => &[],
+            Self::Completed
+            | Self::Partial
+            | Self::Failed
+            | Self::Quarantined
+            | Self::Cancelled => &[],
         }
     }
 
@@ -149,7 +171,7 @@ impl ImportState {
     pub const fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Completed | Self::Partial | Self::Failed | Self::Quarantined
+            Self::Completed | Self::Partial | Self::Failed | Self::Quarantined | Self::Cancelled
         )
     }
 }

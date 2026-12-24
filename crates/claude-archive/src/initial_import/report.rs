@@ -34,7 +34,7 @@ pub(super) async fn mark_permanent_failure(
     sqlx::query(
         "update claude_archive.import_runs
          set state='failed', warnings='[\"claude.archive.invalid\"]'::jsonb, finished_at=now()
-         where run_id=$1 and state not in ('completed','partial','failed')",
+         where run_id=$1 and state not in ('completed','partial','failed','cancelled')",
     )
     .bind(run_id)
     .execute(&mut *tx)
@@ -64,7 +64,7 @@ async fn report_failed_operations_in(
 ) -> Result<(), ReparseError> {
     let operations: Vec<Uuid> = sqlx::query_scalar(
         "select operation_id from claude_archive.platform_operation_imports
-         where import_run_id=$1 and reported_at is null order by operation_id",
+         where import_run_id=$1 and reported_at is null order by operation_id for update",
     )
     .bind(run_id)
     .fetch_all(&mut **tx)
@@ -80,16 +80,55 @@ async fn report_failed_operations_in(
                 "correlation_id": format!("operation:{operation_id}")
             }
         }))?;
-        let envelope = operation_report_envelope(&report)?;
-        let payload = serde_json::to_vec(&envelope.payload)?;
-        sqlx::query("insert into claude_archive.outbox_events (event_id,event_type,aggregate_type,aggregate_id,envelope,payload_digest,correlation_id,tenant_ref,occurred_at) values ($1,$2,'operation',$3,$4,$5,$6,null,$7::timestamptz) on conflict (event_type,payload_digest) do nothing")
-            .bind(envelope.event_id.0).bind(envelope.event_type.to_wire()).bind(operation_id.to_string())
-            .bind(serde_json::to_value(&envelope)?).bind(Sha256::digest(payload).as_slice())
-            .bind(envelope.correlation_id.to_string()).bind(envelope.occurred_at.to_string())
-            .execute(&mut **tx).await?;
-        sqlx::query("update claude_archive.platform_operation_imports set reported_at=now() where operation_id=$1 and reported_at is null")
-            .bind(operation_id).execute(&mut **tx).await?;
+        enqueue_report(tx, operation_id, &report).await?;
     }
+    Ok(())
+}
+
+/// Reports `operation_id` as `cancelled`. The caller holds the row of the operation and knows that
+/// it was not reported yet.
+pub(crate) async fn report_cancelled(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    operation_id: Uuid,
+) -> Result<(), ReparseError> {
+    let report: OperationReported = serde_json::from_value(serde_json::json!({
+        "operation_id": operation_id,
+        "status": "cancelled",
+    }))?;
+    enqueue_report(tx, operation_id, &report).await
+}
+
+/// Enqueues the terminal report of one operation and marks the operation reported.
+async fn enqueue_report(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    operation_id: Uuid,
+    report: &OperationReported,
+) -> Result<(), ReparseError> {
+    let envelope = operation_report_envelope(report)?;
+    let payload = serde_json::to_vec(&envelope.payload)?;
+    sqlx::query(
+        "insert into claude_archive.outbox_events
+         (event_id, event_type, aggregate_type, aggregate_id, envelope, payload_digest,
+          correlation_id, tenant_ref, occurred_at)
+         values ($1, $2, 'operation', $3, $4, $5, $6, null, $7::timestamptz)
+         on conflict (event_type, payload_digest) do nothing",
+    )
+    .bind(envelope.event_id.0)
+    .bind(envelope.event_type.to_wire())
+    .bind(operation_id.to_string())
+    .bind(serde_json::to_value(&envelope)?)
+    .bind(Sha256::digest(payload).as_slice())
+    .bind(envelope.correlation_id.to_string())
+    .bind(envelope.occurred_at.to_string())
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "update claude_archive.platform_operation_imports set reported_at = now()
+         where operation_id = $1 and reported_at is null",
+    )
+    .bind(operation_id)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -229,22 +268,14 @@ pub(super) async fn enqueue_reports_in(
 ) -> Result<(), ReparseError> {
     let operations: Vec<Uuid> = sqlx::query_scalar(
         "select operation_id from claude_archive.platform_operation_imports
-         where import_run_id=$1 and reported_at is null order by operation_id",
+         where import_run_id=$1 and reported_at is null order by operation_id for update",
     )
     .bind(run_id)
     .fetch_all(&mut **tx)
     .await?;
     for operation_id in operations {
         let report = operation_report(operation_id, archive_id, summary)?;
-        let envelope = operation_report_envelope(&report)?;
-        let payload = serde_json::to_vec(&envelope.payload)?;
-        sqlx::query("insert into claude_archive.outbox_events (event_id,event_type,aggregate_type,aggregate_id,envelope,payload_digest,correlation_id,tenant_ref,occurred_at) values ($1,$2,'operation',$3,$4,$5,$6,null,$7::timestamptz) on conflict (event_type,payload_digest) do nothing")
-            .bind(envelope.event_id.0).bind(envelope.event_type.to_wire()).bind(operation_id.to_string())
-            .bind(serde_json::to_value(&envelope)?).bind(Sha256::digest(payload).as_slice())
-            .bind(envelope.correlation_id.to_string()).bind(envelope.occurred_at.to_string())
-            .execute(&mut **tx).await?;
-        sqlx::query("update claude_archive.platform_operation_imports set reported_at=now() where operation_id=$1 and reported_at is null")
-            .bind(operation_id).execute(&mut **tx).await?;
+        enqueue_report(tx, operation_id, &report).await?;
     }
     Ok(())
 }
