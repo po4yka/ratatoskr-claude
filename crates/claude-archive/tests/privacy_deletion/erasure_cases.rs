@@ -433,10 +433,9 @@ async fn tenant_deletion_retains_only_content_free_audit() {
         values ('c6000000-0000-0000-0000-000000000001',
                 'c2100000-0000-0000-0000-000000000001', 'conversation',
                 'c4000000-0000-0000-0000-000000000001', repeat('d1', 32), now());
-        insert into claude_archive.inbox_events
-         (consumer_name, event_id, consumed_at, handler_outcome)
+        insert into claude_archive.inbox (consumer, message_id, subject, outcome)
         values ('private-inbox-consumer', 'c6000000-0000-0000-0000-000000000001',
-                now(), 'processed');
+                'evt.knowledge.analysis.completed.v1', 'applied');
         insert into claude_archive.announced_subjects
          (subject_kind, subject_id, ai_archive_id, owner_ref, account_id)
         values

@@ -51,7 +51,7 @@ const OWNED_TABLES: [&str; 33] = [
     "outbox_events",
     "announced_subjects",
     "knowledge_analysis_links",
-    "inbox_events",
+    "inbox",
 ];
 
 const LIFECYCLE_TABLES: [&str; 8] = [

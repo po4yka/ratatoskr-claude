@@ -23,16 +23,19 @@ use ratatoskr_claude_archive::{
     ArchiveEventFact, ArchiveOutbox, OutboxPublisher, connect_event_bus,
 };
 use ratatoskr_claude_archive_service::RuntimeState;
-use ratatoskr_claude_archive_service::deletion_acks::{
-    AcksSummary, DURABLE, consume_deletion_acks,
-};
+use ratatoskr_claude_archive_service::deletion_acks::{AckHandler, DURABLE, SUBJECT, consumer};
+use ratatoskr_claude_archive_service::workers::processor;
+use ratatoskr_service_runtime::{Readiness, Supervisor};
 use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const OWNER: &str = "user:018f0000-0000-7000-8000-000000000005";
 const TOMBSTONED: &str = "evt.ai_archive.subject.tombstoned.v1";
 const AFTER: Duration = Duration::from_secs(2);
 const CAP: Duration = Duration::from_secs(4);
+/// How long the consumer may take to stop.
+const DRAIN: Duration = Duration::from_secs(5);
 
 /// The Prometheus handle of this test binary, installed once because a recorder is process-wide.
 fn metrics() -> &'static metrics_exporter_prometheus::PrometheusHandle {
@@ -115,7 +118,7 @@ impl Rig {
         metrics();
         let broker = Broker::authorized().expect("a broker with only the Claude stanza starts");
         broker
-            .provision_durable(DURABLE.name, DURABLE.filter_subject, Duration::from_secs(1))
+            .provision_durable(DURABLE, SUBJECT, Duration::from_secs(1))
             .await
             .expect("the stream and the durable are provisioned as Edge does");
         let db = TestDatabase::create().await.expect("a disposable database");
@@ -195,30 +198,27 @@ impl Rig {
         found
     }
 
-    /// Starts the consumer under the Claude identity and returns a way to stop it.
-    async fn consume(
-        &self,
-    ) -> (
-        tokio::sync::oneshot::Sender<()>,
-        tokio::task::JoinHandle<AcksSummary>,
-    ) {
+    /// Starts the consumer under the Claude identity, supervised as in production.
+    async fn consume(&self) -> Supervisor {
         let client = connect_event_bus(&self.broker.url(), &self.broker.service_seed)
             .await
             .expect("the Claude identity connects");
-        let consumer = DURABLE
-            .attach(&jetstream::new(client))
-            .await
-            .expect("the Edge-provisioned durable is found and matches its spec");
-        let pool = self.pool().clone();
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            consume_deletion_acks(&consumer, &pool, async {
-                let _ignored = stopped.await;
-            })
-            .await
-            .expect("the consumer runs until it is stopped")
-        });
-        (stop, task)
+        let mut tasks = Supervisor::new(Readiness::new(), CancellationToken::new());
+        let processor = processor(self.pool(), DURABLE, AckHandler).expect("the schema has a name");
+        tasks.spawn_consumer(client, consumer(), processor);
+        tasks
+    }
+
+    /// How many acknowledgements the inbox holds with `outcome`.
+    async fn consumed(&self, outcome: &str) -> i64 {
+        sqlx::query_scalar(
+            "select count(*) from claude_archive.inbox where consumer = $1 and outcome = $2",
+        )
+        .bind(DURABLE)
+        .bind(outcome)
+        .fetch_one(self.pool())
+        .await
+        .expect("the inbox is readable")
     }
 
     async fn knowledge_says(&self, body: Vec<u8>) {
@@ -277,7 +277,7 @@ async fn an_unacknowledged_tombstone_is_published_again_until_knowledge_acknowle
     assert_eq!(rig.pass().await, 1, "the resend");
     let after_resend = rig.copies().await;
 
-    let (stop, consumer) = rig.consume().await;
+    let tasks = rig.consume().await;
     rig.knowledge_says(acknowledgement_envelope(event_id, "applied"))
         .await;
     let outcome = rig.wait_acknowledged(event_id).await;
@@ -288,8 +288,8 @@ async fn an_unacknowledged_tombstone_is_published_again_until_knowledge_acknowle
         .await
         .expect("the backlog is readable");
     let gauge_after = series("claude_archive_unacknowledged_tombstones");
-    drop(stop);
-    let summary = consumer.await.expect("the consumer task ends");
+    tasks.drain(DRAIN).await.expect("the consumer stops");
+    let applied = rig.consumed("applied").await;
     let resent: i32 = sqlx::query_scalar(
         "select resend_count from claude_archive.outbox_events where event_id = $1",
     )
@@ -329,7 +329,7 @@ async fn an_unacknowledged_tombstone_is_published_again_until_knowledge_acknowle
     );
     assert_eq!(after_stop.len(), 2, "no third copy reached the stream");
     assert_eq!(resent, 1);
-    assert_eq!(summary.recorded, 1);
+    assert_eq!(applied, 1);
     assert_eq!(backlog_unacknowledged.unacknowledged, 1);
     assert!(
         (gauge_unacknowledged - 1.0).abs() < f64::EPSILON,
@@ -346,15 +346,14 @@ async fn a_refused_acknowledgement_stops_the_resend_and_is_counted() {
     assert_eq!(rig.pass().await, 1);
     let before = series("claude_archive_tombstone_refused_total");
 
-    let (stop, consumer) = rig.consume().await;
+    let tasks = rig.consume().await;
     rig.knowledge_says(acknowledgement_envelope(event_id, "refused"))
         .await;
     let outcome = rig.wait_acknowledged(event_id).await;
     rig.make_due(event_id).await;
     let resent = rig.pass().await;
     let after = series("claude_archive_tombstone_refused_total");
-    drop(stop);
-    consumer.await.expect("the consumer task ends");
+    tasks.drain(DRAIN).await.expect("the consumer stops");
     rig.db.cleanup().await.expect("cleanup succeeds");
 
     assert_eq!(outcome.as_deref(), Some("refused"));
@@ -371,7 +370,7 @@ async fn acknowledgements_for_no_row_and_garbage_are_consumed_without_effect() {
     let event_id = rig.enqueue().await;
     assert_eq!(rig.pass().await, 1);
 
-    let (stop, consumer) = rig.consume().await;
+    let tasks = rig.consume().await;
     rig.knowledge_says(acknowledgement_envelope(Uuid::now_v7(), "applied"))
         .await;
     rig.knowledge_says(b"{ not an envelope".to_vec()).await;
@@ -386,8 +385,12 @@ async fn acknowledgements_for_no_row_and_garbage_are_consumed_without_effect() {
     rig.knowledge_says(acknowledgement_envelope(event_id, "applied"))
         .await;
     let outcome = rig.wait_acknowledged(event_id).await;
-    drop(stop);
-    let summary = consumer.await.expect("the consumer task ends");
+    tasks.drain(DRAIN).await.expect("the consumer stops");
+    let consumed = (
+        rig.consumed("applied").await,
+        rig.consumed("skipped").await,
+        rig.consumed("rejected").await,
+    );
     let mut stream = rig
         .knowledge
         .get_stream("ratatoskr_events")
@@ -400,7 +403,7 @@ async fn acknowledgements_for_no_row_and_garbage_are_consumed_without_effect() {
         .state
         .last_sequence;
     let info = stream
-        .get_consumer::<jetstream::consumer::pull::Config>(DURABLE.name)
+        .get_consumer::<jetstream::consumer::pull::Config>(DURABLE)
         .await
         .expect("the durable exists")
         .cached_info()
@@ -408,14 +411,10 @@ async fn acknowledgements_for_no_row_and_garbage_are_consumed_without_effect() {
     rig.db.cleanup().await.expect("cleanup succeeds");
 
     assert_eq!(outcome.as_deref(), Some("applied"));
-    assert_eq!(summary.recorded, 1);
     assert_eq!(
-        summary.ignored, 1,
-        "the acknowledgement for no row is ignored"
-    );
-    assert_eq!(
-        summary.terminated, 2,
-        "the garbage and the forged producer are terminated"
+        consumed,
+        (1, 1, 1),
+        "one recorded, one for no row, one from another producer; the garbage has no identity"
     );
     assert_eq!(info.num_pending, 0, "everything was consumed");
     assert_eq!(
@@ -430,7 +429,7 @@ async fn readiness_stays_green_while_knowledge_never_answers() {
     let event_id = rig.enqueue().await;
     let runtime = RuntimeState::new();
     runtime.mark_startup_complete();
-    runtime.set_deletion_ack_consumer_ready(true);
+    runtime.tasks().component(DURABLE).ready();
     for _ in 0..3 {
         assert_eq!(
             rig.pass().await,

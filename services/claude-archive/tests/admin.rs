@@ -111,8 +111,8 @@ fn live_reports_process_health() {
 #[test]
 fn ready_lists_failing_component() {
     let runtime = Arc::new(RuntimeState::new());
-    // The prober has answered at least once and found the database down.
-    runtime.set_database_reachable(false);
+    // The probe has answered at least once and found the database down.
+    runtime.tasks().component("database").down("unreachable");
     let router =
         ratatoskr_claude_archive_service::admin_router(Arc::clone(&runtime), || "stub".to_owned());
 
@@ -125,13 +125,13 @@ fn ready_lists_failing_component() {
 
     let database = check(&body, "database");
     assert_eq!(database["state"], "fail");
-    assert_eq!(database["reason"], "dependency_unavailable");
+    assert_eq!(database["reason"], "unreachable");
 }
 
 #[test]
 fn ready_succeeds_when_all_checks_pass() {
     let runtime = Arc::new(RuntimeState::new());
-    runtime.set_database_reachable(true);
+    runtime.tasks().component("database").ready();
     runtime.mark_startup_complete();
     let router =
         ratatoskr_claude_archive_service::admin_router(Arc::clone(&runtime), || "stub".to_owned());
@@ -170,27 +170,28 @@ fn ready_succeeds_when_all_checks_pass() {
 #[test]
 fn report_publisher_permission_controls_readiness_and_recovers() {
     let runtime = Arc::new(RuntimeState::new());
-    runtime.set_database_reachable(true);
+    runtime.tasks().component("database").ready();
     runtime.mark_startup_complete();
-    runtime.set_operation_report_publisher_ready(false);
+    let outbox = runtime.tasks().component("outbox");
+    outbox.down("publish_failed");
     let router =
         ratatoskr_claude_archive_service::admin_router(Arc::clone(&runtime), || "stub".to_owned());
     let harness = tokio::runtime::Runtime::new().expect("the test runtime starts");
 
     let (status, body, _) = harness.block_on(async { get(router.clone(), "/health/ready").await });
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(check(&body, "operation_report_publisher")["state"], "fail");
+    assert_eq!(check(&body, "outbox")["state"], "fail");
 
-    runtime.set_operation_report_publisher_ready(true);
+    outbox.ready();
     let (status, body, _) = harness.block_on(async { get(router, "/health/ready").await });
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(check(&body, "operation_report_publisher")["state"], "pass");
+    assert_eq!(check(&body, "outbox")["state"], "pass");
 }
 
 #[test]
 fn draining_reports_not_ready() {
     let runtime = Arc::new(RuntimeState::new());
-    runtime.set_database_reachable(true);
+    runtime.tasks().component("database").ready();
     runtime.mark_startup_complete();
     runtime.begin_draining();
     let router =

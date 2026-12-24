@@ -168,10 +168,9 @@ values ('57000000-0000-0000-0000-000000000001',
         '40000000-0000-0000-0000-000000000001', repeat('44', 32),
         '2026-01-02T00:00:00Z');
 
-insert into claude_archive.inbox_events
- (consumer_name, event_id, consumed_at, handler_outcome)
+insert into claude_archive.inbox (consumer, message_id, subject, outcome)
 values ('knowledge-analysis-completed', '57000000-0000-0000-0000-000000000001',
-        '2026-01-02T00:00:00Z', 'processed');
+        'evt.knowledge.analysis.completed.v1', 'applied');
 
 insert into claude_archive.announced_subjects
  (subject_kind, subject_id, ai_archive_id, owner_ref, account_id)

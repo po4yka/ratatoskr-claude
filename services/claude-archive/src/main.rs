@@ -23,30 +23,17 @@ use ratatoskr_claude_archive::telemetry::SERVICE_NAME;
 use ratatoskr_claude_archive::{
     Config, Database, InitialImportWorker, ParserRegistry, PlatformUsers,
 };
-use ratatoskr_claude_archive_service::RuntimeState;
-use ratatoskr_claude_archive_service::deletion_acks;
-use ratatoskr_claude_archive_service::durable::{Durable, DurableError, DurableSpec};
 use ratatoskr_claude_archive_service::lifecycle_commands::{
     LifecycleCommandResult, ParserMigrateExecution, PortableExportExecution,
     PrivacyDeleteExecuteExecution, PrivacyDeletePlanExecution, ReparseExecution,
     run_parser_migrate_command, run_portable_export_command, run_privacy_delete_execute_command,
     run_privacy_delete_plan_command, run_reparse_command,
 };
-use ratatoskr_claude_archive_service::operation_cancels;
 use ratatoskr_claude_archive_service::operator_commands::OperatorContext;
+use ratatoskr_claude_archive_service::workers::{EventBus, Workers};
+use ratatoskr_claude_archive_service::{PlatformReceiptState, RuntimeState};
 use secrecy::ExposeSecret as _;
-
-/// How often the prober copies the dependency answers into the readiness
-/// facts.
-///
-/// Long enough that the probe is not itself load; short enough that a
-/// readiness state is never more than one scrape interval stale.
-const PROBE_INTERVAL: Duration = Duration::from_secs(5);
-/// Terminal reports are retried gently; each pass has its own finite broker cap.
-const OPERATION_REPORT_INTERVAL: Duration = Duration::from_secs(2);
-const INITIAL_IMPORT_INTERVAL: Duration = Duration::from_millis(250);
-/// How long a consumer waits before it looks for its durable again.
-const ATTACH_RETRY: Duration = Duration::from_secs(2);
+use tokio_util::sync::CancellationToken;
 
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("check-config") {
@@ -260,132 +247,90 @@ async fn tokio_main() -> Result<(), ExitCode> {
     let runtime = Arc::new(RuntimeState::new());
     let listeners = Listeners::bind(&config).await?;
 
-    // The first probes happen before readiness flips, so the process never
-    // reports itself ready over unverified dependencies.
-    let mut background = start_background(&config, &database, &blob_store, &runtime)?;
+    let drain_limit = Duration::from_millis(config.limits.shutdown_timeout_ms);
+    let shutdown = CancellationToken::new();
+    let workers = workers(&config, &database, &blob_store, &runtime, drain_limit)?;
+    let tasks = tokio::spawn(workers.run(shutdown.clone()));
     runtime.mark_startup_complete();
     tracing::info!("startup complete");
 
     let metrics_handle = guard.metrics_handle();
-    // A publisher that stopped on a fatal error never recovers by retrying, so the process exits
-    // non-zero instead of serving as ready while archive events pile up unpublished.
-    let serve_result = tokio::select! {
-        result = serve_listeners(
-            listeners,
-            Arc::clone(&runtime),
-            database,
+    let served = serve_listeners(
+        listeners,
+        runtime,
+        PlatformReceiptState::new(
+            database.clone(),
             blob_store,
-            config.receipt.platform_accounts,
+            &config.receipt.platform_accounts,
             config.limits.max_archive_bytes,
-            move || metrics_handle.render(),
-            Duration::from_millis(config.limits.shutdown_timeout_ms),
-        ) => result,
-        stopped = background.stopped() => Err(stopped.to_owned()),
+        ),
+        move || metrics_handle.render(),
+        drain_limit,
+    )
+    .await;
+    // The listeners stopped first, so no request waits for a task that ends here.
+    shutdown.cancel();
+    let drained = match tasks.await {
+        Ok(drained) => drained.map_err(|error| error.to_string()),
+        Err(_) => Err("the supervisor of the tasks stopped".to_owned()),
     };
+    database.close().await;
 
-    background.abort();
-
-    match serve_result {
+    match served.and(drained) {
         Ok(()) => {
             guard.shutdown();
             Ok(())
         }
         Err(error) => {
-            tracing::error!(%error, "a listener server failed");
+            tracing::error!(%error, "the process did not stop cleanly");
             Err(ExitCode::FAILURE)
         }
     }
 }
 
-/// The long-running tasks that end with the process, and the signals of the ones that must not.
-struct Background {
-    prober: tokio::task::JoinHandle<()>,
-    initial_importer: tokio::task::JoinHandle<()>,
-    operation_reporter: Option<tokio::task::JoinHandle<()>>,
-    reporter_stopped: Option<tokio::sync::oneshot::Receiver<()>>,
-    ack_consumer: Option<tokio::task::JoinHandle<()>>,
-    ack_consumer_stopped: Option<tokio::sync::oneshot::Receiver<()>>,
-    cancel_consumer: Option<tokio::task::JoinHandle<()>>,
-    cancel_consumer_stopped: Option<tokio::sync::oneshot::Receiver<()>>,
-}
-
-fn start_background(
+/// The tasks that run beside the listeners.
+fn workers(
     config: &Config,
     database: &Database,
     blob_store: &BlobStore,
-    runtime: &Arc<RuntimeState>,
-) -> Result<Background, ExitCode> {
-    let prober = spawn_probers(database.clone(), blob_store.clone(), Arc::clone(runtime));
-    let (operation_reporter, reporter_stopped) =
-        start_operation_reporter(config, database, Arc::clone(runtime)).unzip();
-    let (ack_consumer, ack_consumer_stopped) = start_consumer(
-        Consumer::DeletionAcks,
-        config,
-        database,
-        Arc::clone(runtime),
+    runtime: &RuntimeState,
+    drain_limit: Duration,
+) -> Result<Workers, ExitCode> {
+    let registry = ParserRegistry::runtime().map_err(|error| {
+        tracing::error!(%error, "the runtime parser registry was invalid");
+        ExitCode::FAILURE
+    })?;
+    let users = PlatformUsers::new(&config.receipt.platform_accounts);
+    let importer = InitialImportWorker::new(
+        database.pool().clone(),
+        blob_store.clone(),
+        Arc::new(registry),
+        config.limits.clone(),
+        users.clone(),
     )
-    .unzip();
-    let (cancel_consumer, cancel_consumer_stopped) = start_consumer(
-        Consumer::OperationCancels,
-        config,
-        database,
-        Arc::clone(runtime),
-    )
-    .unzip();
-    let initial_importer = start_initial_importer(
-        database,
-        blob_store,
-        &config.limits,
-        PlatformUsers::new(&config.receipt.platform_accounts),
-        config.receipt.max_event_bytes,
-        Arc::clone(runtime),
-    )?;
-    Ok(Background {
-        prober,
-        initial_importer,
-        operation_reporter,
-        reporter_stopped,
-        ack_consumer,
-        ack_consumer_stopped,
-        cancel_consumer,
-        cancel_consumer_stopped,
+    .with_max_event_bytes(config.receipt.max_event_bytes);
+    let event_bus = config
+        .receipt
+        .event_bus_url
+        .clone()
+        .zip(config.receipt.event_bus_nkey_seed_path.clone())
+        .map(|(endpoint, nkey_seed_path)| EventBus {
+            endpoint,
+            nkey_seed_path,
+            relay: OutboxPublisher::new(database.pool().clone()).with_tombstone_resend(
+                Duration::from_secs(config.tombstone.resend_after_seconds),
+                Duration::from_secs(config.tombstone.resend_cap_seconds),
+            ),
+            users,
+        });
+    Ok(Workers {
+        database: database.clone(),
+        blob_store: blob_store.clone(),
+        importer,
+        event_bus,
+        readiness: runtime.tasks(),
+        drain_limit,
     })
-}
-
-impl Background {
-    /// Resolves, naming the task, when one that must run until the process ends has stopped.
-    ///
-    /// A publisher that stopped on a fatal error never recovers by retrying, and a consumer that
-    /// lost its stream reads nothing more, so the process exits non-zero instead of serving as
-    /// ready while archive events pile up unpublished or acknowledgements go unread.
-    async fn stopped(&mut self) -> &'static str {
-        tokio::select! {
-            () = publisher_stopped(self.reporter_stopped.take()) => {
-                "the archive event publisher stopped on a fatal error"
-            }
-            () = publisher_stopped(self.ack_consumer_stopped.take()) => {
-                "the deletion acknowledgement consumer stopped"
-            }
-            () = publisher_stopped(self.cancel_consumer_stopped.take()) => {
-                "the cancel consumer stopped"
-            }
-        }
-    }
-
-    fn abort(&self) {
-        self.prober.abort();
-        self.initial_importer.abort();
-        for task in [
-            &self.operation_reporter,
-            &self.ack_consumer,
-            &self.cancel_consumer,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            task.abort();
-        }
-    }
 }
 
 /// The two loopback sockets of the process: the operator plane and the Platform receipt, which
@@ -421,244 +366,11 @@ async fn bind_listener(
         })
 }
 
-/// Delivers a bounded batch of durable archive events on each interval.
-///
-/// A failed pass is intentionally quiet about broker details: the outbox rows remain pending and
-/// the next pass retries them with the same message ID. A fatal error (a row the pump may never
-/// skip) ends the task and tells the process to exit.
-fn spawn_operation_reporter(
-    outbox: OutboxPublisher,
-    endpoint: String,
-    nkey_seed_path: std::path::PathBuf,
-    runtime: Arc<RuntimeState>,
-    stopped: tokio::sync::oneshot::Sender<()>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(OPERATION_REPORT_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            // The backlog gauges read the table, not the broker, so they move while Knowledge or
-            // the broker is away; they never decide readiness.
-            if outbox.record_backlog().await.is_err() {
-                tracing::warn!("the tombstone backlog could not be read");
-            }
-            match outbox
-                .publish_pending_once(&endpoint, &nkey_seed_path)
-                .await
-            {
-                Ok(_) => runtime.set_operation_report_publisher_ready(outbox.is_healthy()),
-                Err(error) if error.is_fatal() => {
-                    runtime.set_operation_report_publisher_ready(false);
-                    tracing::error!(
-                        class = "fatal",
-                        "the archive event publisher cannot continue"
-                    );
-                    let _ignored = stopped.send(());
-                    return;
-                }
-                Err(_) => {
-                    runtime.set_operation_report_publisher_ready(false);
-                    tracing::warn!("archive event publication deferred");
-                }
-            }
-        }
-    })
-}
-
-fn start_operation_reporter(
-    config: &Config,
-    database: &Database,
-    runtime: Arc<RuntimeState>,
-) -> Option<(
-    tokio::task::JoinHandle<()>,
-    tokio::sync::oneshot::Receiver<()>,
-)> {
-    let (endpoint, nkey_seed_path) = config
-        .receipt
-        .event_bus_url
-        .as_ref()
-        .zip(config.receipt.event_bus_nkey_seed_path.as_ref())?;
-    runtime.set_operation_report_publisher_ready(false);
-    let (stopped, stopped_receiver) = tokio::sync::oneshot::channel();
-    let handle = spawn_operation_reporter(
-        OutboxPublisher::new(database.pool().clone()).with_tombstone_resend(
-            Duration::from_secs(config.tombstone.resend_after_seconds),
-            Duration::from_secs(config.tombstone.resend_cap_seconds),
-        ),
-        endpoint.expose_secret().to_owned(),
-        nkey_seed_path.clone(),
-        runtime,
-        stopped,
-    );
-    Some((handle, stopped_receiver))
-}
-
-/// The consumers of the two durables that Edge provisions for this service.
-#[derive(Debug, Clone, Copy)]
-enum Consumer {
-    DeletionAcks,
-    OperationCancels,
-}
-
-impl Consumer {
-    const fn durable(self) -> DurableSpec {
-        match self {
-            Self::DeletionAcks => deletion_acks::DURABLE,
-            Self::OperationCancels => operation_cancels::DURABLE,
-        }
-    }
-
-    fn set_ready(self, runtime: &RuntimeState, ready: bool) {
-        match self {
-            Self::DeletionAcks => runtime.set_deletion_ack_consumer_ready(ready),
-            Self::OperationCancels => runtime.set_operation_cancel_consumer_ready(ready),
-        }
-    }
-
-    async fn run(
-        self,
-        durable: &Durable,
-        pool: &sqlx::PgPool,
-        users: &PlatformUsers,
-    ) -> Result<(), DurableError> {
-        let forever = std::future::pending();
-        match self {
-            Self::DeletionAcks => deletion_acks::consume_deletion_acks(durable, pool, forever)
-                .await
-                .map(drop),
-            Self::OperationCancels => {
-                operation_cancels::consume_operation_cancels(durable, pool, users, forever)
-                    .await
-                    .map(drop)
-            }
-        }
-    }
-}
-
-/// Starts one consumer when the event bus is configured.
-///
-/// It looks for its durable until Edge has provisioned it, and is unready until then. When it stops
-/// the receiver resolves and the process ends.
-fn start_consumer(
-    consumer: Consumer,
-    config: &Config,
-    database: &Database,
-    runtime: Arc<RuntimeState>,
-) -> Option<(
-    tokio::task::JoinHandle<()>,
-    tokio::sync::oneshot::Receiver<()>,
-)> {
-    let (endpoint, nkey_seed_path) = config
-        .receipt
-        .event_bus_url
-        .as_ref()
-        .zip(config.receipt.event_bus_nkey_seed_path.as_ref())?;
-    consumer.set_ready(&runtime, false);
-    let (stopped, stopped_receiver) = tokio::sync::oneshot::channel();
-    let endpoint = endpoint.expose_secret().to_owned();
-    let nkey_seed_path = nkey_seed_path.clone();
-    let pool = database.pool().clone();
-    let users = PlatformUsers::new(&config.receipt.platform_accounts);
-    let handle = tokio::spawn(async move {
-        let name = consumer.durable().name;
-        let durable = loop {
-            match attach(consumer.durable(), &endpoint, &nkey_seed_path).await {
-                Ok(durable) => break durable,
-                Err(error) => {
-                    tracing::warn!(durable = name, %error, "a durable is not usable yet");
-                    tokio::time::sleep(ATTACH_RETRY).await;
-                }
-            }
-        };
-        consumer.set_ready(&runtime, true);
-        let error = consumer.run(&durable, &pool, &users).await.err();
-        consumer.set_ready(&runtime, false);
-        tracing::error!(durable = name, ?error, "a consumer cannot continue");
-        let _ignored = stopped.send(());
-    });
-    Some((handle, stopped_receiver))
-}
-
-async fn attach(
-    durable: DurableSpec,
-    endpoint: &str,
-    nkey_seed_path: &std::path::Path,
-) -> Result<Durable, String> {
-    let client = ratatoskr_claude_archive::connect_event_bus(endpoint, nkey_seed_path)
-        .await
-        .map_err(|error| error.to_string())?;
-    durable
-        .attach(&async_nats::jetstream::new(client))
-        .await
-        .map_err(|error| error.to_string())
-}
-
-/// Resolves when the publisher task has ended; never resolves when none is configured.
-async fn publisher_stopped(stopped: Option<tokio::sync::oneshot::Receiver<()>>) {
-    match stopped {
-        Some(receiver) => {
-            let _ignored = receiver.await;
-        }
-        None => std::future::pending::<()>().await,
-    }
-}
-
-fn spawn_initial_importer(
-    worker: InitialImportWorker,
-    runtime: Arc<RuntimeState>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(INITIAL_IMPORT_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            let ready = worker.process_pending_once().await.is_ok();
-            runtime.set_initial_import_worker_ready(ready);
-            if !ready {
-                tracing::warn!("initial archive import pass deferred");
-            }
-        }
-    })
-}
-
-fn start_initial_importer(
-    database: &Database,
-    blob_store: &BlobStore,
-    limits: &ratatoskr_claude_archive::Limits,
-    platform_users: PlatformUsers,
-    max_event_bytes: usize,
-    runtime: Arc<RuntimeState>,
-) -> Result<tokio::task::JoinHandle<()>, ExitCode> {
-    runtime.set_initial_import_worker_ready(false);
-    let registry = ParserRegistry::runtime().map_err(|error| {
-        tracing::error!(%error, "the runtime parser registry was invalid");
-        ExitCode::FAILURE
-    })?;
-    Ok(spawn_initial_importer(
-        InitialImportWorker::new(
-            database.pool().clone(),
-            blob_store.clone(),
-            Arc::new(registry),
-            limits.clone(),
-            platform_users,
-        )
-        .with_max_event_bytes(max_event_bytes),
-        runtime,
-    ))
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "startup owns each independently drained runtime dependency"
-)]
+/// Serves both listeners until a stop signal, and then until the requests in flight ended.
 async fn serve_listeners(
     listeners: Listeners,
     runtime: Arc<RuntimeState>,
-    database: Database,
-    blob_store: BlobStore,
-    platform_accounts: Vec<(uuid::Uuid, uuid::Uuid)>,
-    max_archive_bytes: u64,
+    receipt: PlatformReceiptState,
     render_metrics: impl Fn() -> String + Send + Sync + 'static,
     shutdown_timeout: Duration,
 ) -> Result<(), String> {
@@ -674,24 +386,14 @@ async fn serve_listeners(
     .into_future();
     let receipt = axum::serve(
         listeners.receipt,
-        ratatoskr_claude_archive_service::receipt_router(
-            ratatoskr_claude_archive_service::PlatformReceiptState::new(
-                database.clone(),
-                blob_store,
-                &platform_accounts,
-                max_archive_bytes,
-            ),
-        ),
+        ratatoskr_claude_archive_service::receipt_router(receipt),
     )
     .with_graceful_shutdown(drained(shutdown_rx))
     .into_future();
     let server = async { tokio::try_join!(operator, receipt).map(|((), ())| ()) };
     tokio::pin!(server);
     tokio::select! {
-        result = &mut server => {
-            database.close().await;
-            result.map_err(|error| error.to_string())
-        }
+        result = &mut server => result.map_err(|error| error.to_string()),
         result = shutdown_signal() => {
             result.map_err(|error| error.to_string())?;
             // Readiness fails immediately; both listeners stay open through the drain window so
@@ -699,41 +401,11 @@ async fn serve_listeners(
             runtime.begin_draining();
             let _ignored = shutdown_tx.send(true);
             if tokio::time::timeout(shutdown_timeout, &mut server).await.is_err() {
-                database.close().await;
                 return Err("the listeners did not stop within the shutdown bound".to_owned());
             }
-            database.close().await;
             Ok(())
         }
     }
-}
-
-/// Copies the dependency answers into readiness forever.
-///
-/// A separate loop because it answers a different question at a different
-/// cadence than any request: this keeps `/health/ready` honest while adding
-/// almost no load — one round trip per dependency per interval.
-fn spawn_probers(
-    database: Database,
-    blob_store: BlobStore,
-    runtime: Arc<RuntimeState>,
-) -> tokio::task::JoinHandle<()> {
-    // The blocking filesystem probe runs off the async workers.
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(PROBE_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            runtime.set_database_reachable(database.ping().await.is_ok());
-            let writable = tokio::task::spawn_blocking({
-                let blob_store = blob_store.clone();
-                move || blob_store.writable_probe()
-            })
-            .await
-            .unwrap_or(false);
-            runtime.set_blob_store_writable(writable);
-        }
-    })
 }
 
 #[cfg(unix)]

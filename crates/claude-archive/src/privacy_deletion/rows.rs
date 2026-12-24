@@ -366,7 +366,7 @@ async fn delete_inventory_rows(
          (select subject_id from claude_archive.privacy_deletion_items where request_id = $1 and item_kind = 'import_run' and action = 'remove_record')",
         "delete from claude_archive.knowledge_analysis_links where completion_event_id::text in
          (select subject_id from claude_archive.privacy_deletion_items where request_id = $1 and item_kind = 'analysis_link' and action = 'remove_record')",
-        "delete from claude_archive.inbox_events where event_id::text in
+        "delete from claude_archive.inbox where message_id::text in
          (select subject_id from claude_archive.privacy_deletion_items where request_id = $1 and item_kind = 'inbox' and action = 'remove_record')",
         "delete from claude_archive.extracted_artifacts where extracted_artifact_id::text in
          (select subject_id from claude_archive.privacy_deletion_items where request_id = $1 and item_kind = 'extracted_artifact')",

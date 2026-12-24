@@ -89,23 +89,22 @@ pub fn decode(bytes: &[u8]) -> Result<CancelRequest, Rejection> {
     })
 }
 
-/// Stores `request` and applies it as far as the state of the import allows.
+/// Stores `request` and applies it as far as the state of the import allows. The caller commits.
 ///
 /// # Errors
 ///
 /// Returns [`ReparseError`] when the database fails. Repeating the call is safe.
 pub async fn record(
-    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
     users: &PlatformUsers,
     request: &CancelRequest,
 ) -> Result<CancelOutcome, ReparseError> {
-    let mut tx = pool.begin().await?;
     // Another service can run the operation, or its archive never arrives here.
     sqlx::query(
         "delete from claude_archive.operation_cancels
          where requested_at < now() - interval '1 day'",
     )
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     sqlx::query(
         "insert into claude_archive.operation_cancels (operation_id, tenant_ref)
@@ -113,11 +112,9 @@ pub async fn record(
     )
     .bind(request.operation_id)
     .bind(&request.tenant_ref)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    let outcome = settle(&mut tx, users, request.operation_id).await?;
-    tx.commit().await?;
-    Ok(outcome)
+    settle(tx, users, request.operation_id).await
 }
 
 /// Applies one stored cancel whose archive has arrived since, or whose import stopped.

@@ -958,18 +958,21 @@ comment on table claude_archive.knowledge_analysis_links is
     'Validated Knowledge completion links. Every row names one already-published immutable archive revision.';
 
 -- ---------------------------------------------------------------------------------------------
--- inbox_events
+-- inbox: the definition of ratatoskr-service-runtime, which reads and writes it
 -- ---------------------------------------------------------------------------------------------
 
-create table claude_archive.inbox_events (
-    consumer_name   text        not null,
-    event_id        uuid        not null,
-    consumed_at     timestamptz not null,
-    handler_outcome text        not null,
-    constraint inbox_events_consumer_name_event_id_pkey primary key (consumer_name, event_id),
-    constraint inbox_events_handler_outcome_check
-        check (handler_outcome in ('processed', 'rejected', 'skipped'))
+create table claude_archive.inbox (
+    consumer    text        not null,
+    message_id  uuid        not null,
+    subject     text        not null,
+    outcome     text        not null,
+    consumed_at timestamptz not null default clock_timestamp(),
+
+    constraint inbox_message_is_consumed_once
+        primary key (consumer, message_id),
+    constraint inbox_outcome_is_known
+        check (outcome in ('applied', 'skipped', 'rejected'))
 );
 
-comment on table claude_archive.inbox_events is
-    'Consumer inbox deduplication under at-least-once delivery.';
+comment on table claude_archive.inbox is
+    'The messages that a consumer has finished, so that a redelivery changes nothing. Rows are deleted after 8 days.';

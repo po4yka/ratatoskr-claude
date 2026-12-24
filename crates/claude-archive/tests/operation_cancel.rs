@@ -83,9 +83,18 @@ impl Setup {
     async fn cancel_as(&self, operation: Uuid, user: Uuid) -> CancelOutcome {
         let request =
             operation_cancel::decode(&command(operation, user)).expect("the command is valid");
-        operation_cancel::record(self.db.database.pool(), &self.users, &request)
+        let mut tx = self
+            .db
+            .database
+            .pool()
+            .begin()
             .await
-            .expect("the cancel is recorded")
+            .expect("a transaction");
+        let outcome = operation_cancel::record(&mut tx, &self.users, &request)
+            .await
+            .expect("the cancel is recorded");
+        tx.commit().await.expect("the cancel commits");
+        outcome
     }
 
     async fn pass(&self) -> usize {

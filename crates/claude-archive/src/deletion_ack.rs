@@ -110,7 +110,7 @@ const OLDEST_METRIC: &str = "claude_archive_oldest_unacknowledged_tombstone_age_
 ///
 /// Returns the database error when the row cannot be read or updated.
 pub async fn acknowledge(
-    pool: &sqlx::PgPool,
+    connection: &mut sqlx::PgConnection,
     acknowledgement: &KnowledgeDeletionAcknowledged,
 ) -> Result<Acknowledgement, sqlx::Error> {
     if acknowledgement.family != DeletionAckFamily::AiArchive {
@@ -132,7 +132,7 @@ pub async fn acknowledge(
     .bind(event_id)
     .bind(&owner)
     .bind(outcome)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *connection)
     .await?;
     if recorded.is_some() {
         if outcome == "refused" {
@@ -151,7 +151,7 @@ pub async fn acknowledge(
     )
     .bind(event_id)
     .bind(owner)
-    .fetch_one(pool)
+    .fetch_one(connection)
     .await?;
     Ok(if known {
         Acknowledgement::AlreadyRecorded

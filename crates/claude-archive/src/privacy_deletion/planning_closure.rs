@@ -452,8 +452,8 @@ async fn add_downstream(
     }
     let inbox: Vec<Uuid> = ids(
         transaction,
-        "select event_id from claude_archive.inbox_events
-         where event_id = any($1) order by event_id",
+        "select distinct message_id from claude_archive.inbox
+         where message_id = any($1) order by message_id",
         &completion_ids,
     )
     .await?;

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use ratatoskr_ai_archive_contracts::AiArchiveTombstone;
 use ratatoskr_claude_archive::blob_store::scratch::{remove, temp_root};
-use ratatoskr_claude_archive::deletion_ack::{Acknowledgement, acknowledge};
+use ratatoskr_claude_archive::deletion_ack::{self, Acknowledgement};
 use ratatoskr_claude_archive::privacy_deletion::{
     DeletionItemKind, PrivacyDeletionExecutor, PrivacyDeletionPlanner,
     RawExportDeletionPlanRequest, TenantDeletionPlanRequest,
@@ -49,6 +49,13 @@ fn tombstone(owner: &str, archive: Uuid) -> AiArchiveTombstone {
         "observed_at": "2026-08-27T06:00:00Z"
     }))
     .expect("the tombstone fixture decodes")
+}
+
+async fn acknowledge(
+    pool: &PgPool,
+    message: &KnowledgeDeletionAcknowledged,
+) -> Result<Acknowledgement, sqlx::Error> {
+    deletion_ack::acknowledge(&mut *pool.acquire().await?, message).await
 }
 
 fn acknowledgement(event_id: Uuid, owner: &str, outcome: &str) -> KnowledgeDeletionAcknowledged {
