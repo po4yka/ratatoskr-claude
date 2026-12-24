@@ -17,7 +17,7 @@ ratatoskr-claude-archive = { version = "=0.1.0", path = "crates/claude-archive" 
 tokio     = { version = "1.55.0", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["io-util"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-axum      = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+axum      = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 async-nats = { version = "0.53.0", default-features = false, features = ["server_2_10", "server_2_11", "server_2_12", "server_2_14", "service", "aws-lc-rs", "jetstream", "nkeys", "crypto", "object-store", "kv", "websockets", "nuid"] }
 tower     = { version = "0.5.3", features = ["util"] }
 http-body-util = "0.1.5"

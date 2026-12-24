@@ -106,6 +106,8 @@ create unique index exports_account_archive_hash_key
 create unique index exports_organization_archive_hash_key
     on claude_archive.exports (organization_ref, archive_hash)
     where organization_ref is not null;
+create index exports_listing_idx
+    on claude_archive.exports (account_ref, received_at desc) where account_ref is not null;
 
 comment on table claude_archive.exports is
     'One immutable snapshot of provider evidence: hash, BlobStore reference, acquisition mode.';
@@ -142,6 +144,8 @@ comment on column claude_archive.import_runs.next_attempt_at is
 -- Platform operation correlation is durable at raw receipt, while terminal
 -- reporting waits for the import result. Multiple operations may reuse one
 -- immutable export and its import run.
+create index import_runs_export_idx on claude_archive.import_runs (export_id);
+
 create table claude_archive.platform_operation_imports (
     operation_id uuid primary key,
     export_id    uuid not null references claude_archive.exports (export_id),
@@ -202,7 +206,8 @@ comment on column claude_archive.projects.parser_name is
     'Parser release that last wrote this row; null when the row did not come from a parser. A reparse that reads '
     'unchanged content leaves the stamp alone, so the published content digest stays stable.';
 
-create index projects_account_idx on claude_archive.projects (account_id);
+create index projects_listing_idx
+    on claude_archive.projects (account_id, created_at desc, project_id desc);
 
 -- ---------------------------------------------------------------------------------------------
 -- project_sources
@@ -253,6 +258,7 @@ create table claude_archive.conversations (
     external_project_id      text,
     provider_created_at      timestamptz,
     provider_updated_at      timestamptz,
+    listed_at                timestamptz not null default now(),
     parser_name              text,
     parser_version           text,
     content_digest           text,
@@ -279,7 +285,14 @@ comment on column claude_archive.conversations.content_digest is
     'Digest of the content the row holds now, the newest version imported. entity_versions keeps the '
     'version each retained export presented (XR-021 CONTRACTS.md R4-03).';
 
-create index conversations_account_idx on claude_archive.conversations (account_id);
+comment on column claude_archive.conversations.listed_at is
+    'The place of the conversation in the listing of its owner: the provider creation time at the '
+    'first import, or the time of that import. It never changes, so a walk through pages is stable.';
+
+create index conversations_listing_idx
+    on claude_archive.conversations (account_id, listed_at desc, conversation_id desc);
+create index conversations_project_listing_idx
+    on claude_archive.conversations (project_id, listed_at desc, conversation_id desc);
 create index conversations_unlinked_project_idx
     on claude_archive.conversations (account_id, external_project_id)
     where project_id is null and external_project_id is not null;
@@ -317,7 +330,8 @@ comment on column claude_archive.messages.parent_message_id is
     'A parent edge must point inside the same conversation. PostgreSQL cannot express that '
     'declaratively (no subqueries in CHECK), so the importer owns the validation.';
 
-create index messages_conversation_idx on claude_archive.messages (conversation_id);
+create index messages_reading_idx on claude_archive.messages
+    (conversation_id, (coalesce(source_ordinal, 2147483647)), message_id);
 create index messages_parent_idx on claude_archive.messages (parent_message_id)
     where parent_message_id is not null;
 
@@ -420,6 +434,8 @@ create unique index artifacts_message_external_key
 create unique index artifacts_unscoped_external_key
     on claude_archive.artifacts (account_id, external_artifact_id)
     where conversation_id is null and message_id is null and project_id is null;
+create index artifacts_listing_idx
+    on claude_archive.artifacts (account_id, first_seen_at desc, artifact_id desc);
 
 -- ---------------------------------------------------------------------------------------------
 -- artifact_versions

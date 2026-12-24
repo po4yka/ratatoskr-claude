@@ -43,6 +43,7 @@ uuid.workspace = true
 ratatoskr-claude-archive = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 metrics-exporter-prometheus.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true

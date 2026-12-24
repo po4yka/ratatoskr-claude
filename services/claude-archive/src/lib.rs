@@ -43,6 +43,7 @@ mod fault;
 pub mod lifecycle_commands;
 pub mod operation_cancels;
 pub mod operator_commands;
+mod read_api;
 
 /// No probe of this dependency has answered yet.
 const COMPONENT_ABSENT: u8 = 0;
@@ -299,7 +300,7 @@ const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
 /// The HTTP stream cannot outrun the archive reader by more than this bound.
 const RECEIPT_PIPE_BYTES: usize = 64 * 1024;
 
-/// Verified local dependencies used only by the Platform receipt route.
+/// Verified local dependencies of the Platform receipt route and the read routes.
 #[derive(Debug, Clone)]
 pub struct PlatformReceiptState {
     database: Database,
@@ -349,7 +350,8 @@ pub fn admin_router(
         .layer(middleware::from_fn(no_store))
 }
 
-/// Builds the private Platform receipt router, served on the receipt listener only.
+/// Builds the private Platform receipt router, served on the receipt listener only, with the read
+/// routes that Edge calls for a user.
 ///
 /// The receipt route and the capability probe share one sub-router, so the capability is
 /// advertised exactly while the receipt works, and the operator plane is never reachable on this
@@ -365,6 +367,7 @@ pub fn receipt_router(receipt: PlatformReceiptState) -> Router {
             CAPABILITIES_PATH,
             get(receipt_capabilities).fallback(method_not_allowed),
         )
+        .merge(read_api::router())
         .with_state(Arc::new(receipt))
         .layer(middleware::from_fn(no_store))
 }

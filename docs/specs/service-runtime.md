@@ -21,7 +21,8 @@ How the `ratatoskr-claude-archive` process starts, what it reports about its hea
 
 ## Listeners
 
-- The receipt listener serves only the [receipt and capability routes](archive-receipt.md). The operator listener
+- The receipt listener serves only the [receipt and capability routes](archive-receipt.md) and the
+  [read routes](read-routes.md). The operator listener
   serves only `/health/live`, `/health/ready`, `/metrics` and `/version`. Each answers `404` for the other's
   routes.
 
