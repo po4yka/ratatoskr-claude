@@ -24,6 +24,8 @@ with a [privacy deletion](privacy-deletion.md).
 
 - The operation is reported `cancelled` once, with no result and no error. A repeated command changes nothing.
 - The import of a [synthetic export](consumer-export-projection-parser.md) looks for a cancel only before it commits.
+- A record that has started is finished first, so the size of a conversation sets the delay. A conversation of 65 MiB
+  took 11 seconds in a release build.
 - While the raw archive is checked and hashed the import counts as waiting.
 - When the process ends between the rollback and the erasure, the stored bytes stay without a row that names them.
 - The same archive can be sent again. It gets a new run, because a cancelled run has no way out.
