@@ -273,6 +273,24 @@ impl BlobStore {
         Ok(bytes)
     }
 
+    /// Reads at most `length` bytes from `offset`, after the whole object passed its integrity check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] like [`BlobStore::read`].
+    pub fn read_range(
+        &self,
+        reference: &BlobRef,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, StoreError> {
+        let mut file = self.open_verified(reference)?;
+        file.seek(io::SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        file.take(length).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     /// Names the object this store holds under `digest_hex`, taking its length from the object.
     ///
     /// Callers that only know a content address (a deletion inventory stores keys, not lengths)

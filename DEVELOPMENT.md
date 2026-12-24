@@ -62,7 +62,7 @@ command list is byte-identical to `.github/workflows/ci.yml`.
 docker compose up -d
 cargo run -p ratatoskr-claude-archive-service
 # operator plane on 127.0.0.1:9086: /health/live /health/ready /metrics /version
-# Platform receipt on 127.0.0.1:8097: POST /v1/ai-archives/receipt, GET /v1/capabilities
+# Platform receipt on 127.0.0.1:8097: POST /v1/ai-archives/receipt, GET /v1/capabilities, GET /v1/claude/...
 ```
 
 Configuration comes from `RATATOSKR__*` environment variables; required:
@@ -87,7 +87,7 @@ The tests that start a broker of their own (`inbox_prefix.rs`, whose only user i
 The process binds two loopback listeners (XR-021 CONTRACTS.md S05). The operator listener
 (`RATATOSKR__ADMIN__LISTEN_ADDRESS`, default `127.0.0.1:9086`) serves `/health/live`, `/health/ready`,
 `/metrics` and `/version` and nothing else. The receipt listener (`RATATOSKR__RECEIPT__LISTEN_ADDRESS`,
-default `127.0.0.1:8097`) serves the private Platform receipt and nothing else, so the operator plane is
+default `127.0.0.1:8097`) serves the private Platform receipt and the read routes (`docs/specs/read-routes.md`) and nothing else, so the operator plane is
 never reachable on the port Platform forwards to. Each router refuses the other's routes with `404`, a
 test per router proves it, and configuration refuses the same address for both.
 
