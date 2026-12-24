@@ -19,6 +19,12 @@ any of these typed outcomes:
 - unsupported capability: the matching parser lacks one that was requested;
 - ambiguous: more than one declaration matches. Extra versions registered for operators do not change this.
 
+## Parsers that stream
+
+The [Claude consumer export](claude-consumer-export.md) parser is declared here and selected like any other, but
+it has no executor over a whole document, because it reads one record at a time. The import worker calls it. A
+reparse needs a newer version, and there is none; the first one must stream as well.
+
 ## Exact lookup for operators
 
 - An exact name and version resolves to that one executable parser, or to nothing when its declaration does

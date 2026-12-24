@@ -24,42 +24,47 @@ pub(crate) async fn register_blobs(
     store: &BlobStore,
     prepared: &PreparedInitialImport,
 ) -> Result<(), ReparseError> {
-    let mut references: Vec<&BlobRef> = vec![&prepared.evidence_ref];
-    let mut staged: Vec<&[u8]> = vec![prepared.plan.evidence.as_slice()];
-    for artifact in &prepared.artifacts {
-        for version in &artifact.versions {
-            if let ArtifactVersionAvailability::Verified { blob_ref } = &version.availability {
-                references.push(blob_ref);
-            }
-        }
-    }
-    for outcome in &prepared.knowledge_outcomes {
-        match &outcome.availability {
-            KnowledgeFileAvailability::Verified { blob_ref } => references.push(blob_ref),
-            KnowledgeFileAvailability::Quarantined {
-                evidence_blob_ref, ..
-            } => references.push(evidence_blob_ref),
-            KnowledgeFileAvailability::ReferencedOnly => {}
-        }
-    }
-    for artifact in &prepared.plan.parsed.artifacts {
-        staged.extend(
-            artifact
-                .versions
-                .iter()
-                .filter_map(|version| version.bytes.as_deref()),
-        );
-    }
-    staged.extend(
-        prepared
-            .plan
-            .parsed
-            .project_knowledge_files
-            .iter()
-            .filter_map(|file| file.bytes.as_deref()),
-    );
+    let mut references = referenced_blobs(&prepared.artifacts, &prepared.knowledge_outcomes);
+    references.push(&prepared.evidence_ref);
+    let mut staged = staged_bytes(&prepared.plan.parsed);
+    staged.push(prepared.plan.evidence.as_slice());
     crate::blob_protocol::register(tx, store, &references, &staged).await?;
     Ok(())
+}
+
+/// Every blob the rows of these Artifacts and knowledge files will reference.
+pub(crate) fn referenced_blobs<'a>(
+    artifacts: &'a [ReconciledArtifact],
+    outcomes: &'a [crate::ProjectKnowledgeIngestResult],
+) -> Vec<&'a BlobRef> {
+    let versions = artifacts
+        .iter()
+        .flat_map(|artifact| &artifact.versions)
+        .filter_map(crate::ReconciledArtifactVersion::verified_blob_ref);
+    let files = outcomes
+        .iter()
+        .filter_map(|outcome| match &outcome.availability {
+            KnowledgeFileAvailability::Verified { blob_ref } => Some(blob_ref),
+            KnowledgeFileAvailability::Quarantined {
+                evidence_blob_ref, ..
+            } => Some(evidence_blob_ref),
+            KnowledgeFileAvailability::ReferencedOnly => None,
+        });
+    versions.chain(files).collect()
+}
+
+/// The bytes a missing blob can be stored from again.
+pub(crate) fn staged_bytes(parsed: &crate::ParsedExport) -> Vec<&[u8]> {
+    let versions = parsed
+        .artifacts
+        .iter()
+        .flat_map(|artifact| &artifact.versions)
+        .filter_map(|version| version.bytes.as_deref());
+    let files = parsed
+        .project_knowledge_files
+        .iter()
+        .filter_map(|file| file.bytes.as_deref());
+    versions.chain(files).collect()
 }
 
 /// The one owner the schema allows an Artifact: a message, a conversation or a project.
@@ -208,7 +213,15 @@ async fn insert_versions(
     artifact_id: Uuid,
     artifact: &ReconciledArtifact,
 ) -> Result<(), ReparseError> {
-    for (index, version) in artifact.versions.iter().enumerate() {
+    // A version an earlier export brought keeps its place, and a new one goes after all of them.
+    let mut next: i64 = sqlx::query_scalar(
+        "select coalesce(max(version_index), -1) + 1 from claude_archive.artifact_versions
+         where artifact_id = $1",
+    )
+    .bind(artifact_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    for version in &artifact.versions {
         let blob = match &version.availability {
             ArtifactVersionAvailability::Verified { blob_ref } => Some(blob_ref),
             _ => None,
@@ -224,7 +237,7 @@ async fn insert_versions(
         .bind(artifact_id)
         .bind(&version.external_id)
         .bind(&version.previous_external_id)
-        .bind(i64::try_from(index).map_err(|_| ReparseError::Conflict)?)
+        .bind(next)
         .bind(blob.map(|blob| format!("sha256/{}", blob.digest_hex)))
         .bind(&version.media_type)
         .bind(blob.and_then(|blob| decode_hex(&blob.digest_hex)))
@@ -233,7 +246,10 @@ async fn insert_versions(
         .fetch_optional(&mut **tx)
         .await?;
         let version_id = match inserted {
-            Some(id) => id,
+            Some(id) => {
+                next += 1;
+                id
+            }
             None => {
                 sqlx::query_scalar(
                     "select version_id from claude_archive.artifact_versions

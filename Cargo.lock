@@ -1642,6 +1642,7 @@ version = "0.1.0"
 dependencies = [
  "async-nats",
  "futures-util",
+ "jiff",
  "metrics",
  "metrics-exporter-prometheus",
  "nkeys 0.6.0",

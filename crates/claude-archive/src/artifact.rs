@@ -276,6 +276,11 @@ impl ArtifactReconciler {
                 ArtifactVersionAnomaly::InvalidMediaType,
             ));
         }
+        if version.declared_sha256.is_none() && version.embedded {
+            return Ok(ArtifactVersionAvailability::Verified {
+                blob_ref: evidence_blob_ref,
+            });
+        }
         let Some(declared_sha256) = &version.declared_sha256 else {
             return Ok(quarantined(
                 evidence_blob_ref,

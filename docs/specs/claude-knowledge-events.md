@@ -27,6 +27,12 @@ stops the publisher and the process.
 - The owner is the Platform user of the archive account. An account without a mapping emits no fact.
 - Every subject fact carries the export digest and the parser name and version, and references instead of raw
   archive bytes.
+- A conversation fact carries the prose of its messages. A tool call goes out with its name and a tool result with
+  its outcome, both with the provider id when there is one. Any other block goes out as an unknown part
+  `withheld_part` with its `source_kind` and `byte_size`. The archive keeps the content, which can be larger than
+  a fact may be. An `unknown` part travels verbatim.
+- Facts are built one subject at a time, and a conversation whose text alone is over the event limit is not
+  loaded. The archive-imported fact is written last and carries the earliest time, so it is published first.
 - An Artifact has one identity per account and scope, for message, conversation, project and unscoped
   Artifacts alike. A later export observes the existing row.
 - A subject that cannot be projected, for example an Artifact without verified bytes, gets no fact. The import

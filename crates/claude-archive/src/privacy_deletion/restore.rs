@@ -13,13 +13,13 @@
 //! when its row is current, because the part history is append-only: an export that is not
 //! cumulative leaves the row current and the history holding text only the deleted export wrote.
 
-use ratatoskr_identifiers::WireTimestamp;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use super::PrivacyDeletionExecutionError;
 use crate::Conversation;
 use crate::entity_versions::{CONVERSATION, PROJECT, ProjectVersion};
+use crate::provider_time::provider_instant_text;
 use crate::reparse::persist_messages;
 
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -205,15 +205,13 @@ async fn restore_conversation(
         persist_messages(tx, *export_id, id, &conversation).await?;
     }
     let newest: Conversation = serde_json::from_value(snapshot.clone())?;
-    let created = newest
-        .created_at
-        .as_deref()
-        .and_then(|value| WireTimestamp::parse(value).ok())
-        .map(|instant| instant.to_string());
+    let created = provider_instant_text(newest.created_at.as_deref());
+    let updated = provider_instant_text(newest.updated_at.as_deref());
     sqlx::query(
         "update claude_archive.conversations c
          set title = $2, provider_created_at = $3::timestamptz, parser_name = $4,
              parser_version = $5, content_digest = $6, last_seen_at = now(),
+             external_project_id = $7, provider_updated_at = $8::timestamptz,
              project_id = (select p.project_id from claude_archive.projects p
                            where p.account_id = c.account_id and p.external_project_id = $7)
          where c.conversation_id = $1",
@@ -225,6 +223,7 @@ async fn restore_conversation(
     .bind(&newest.parser.parser_version)
     .bind(digest)
     .bind(&newest.project_external_id)
+    .bind(updated)
     .execute(&mut **tx)
     .await?;
     Ok(())

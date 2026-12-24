@@ -184,6 +184,11 @@ impl ArchiveEntry {
         &self.path
     }
 
+    /// The position of the entry in the central directory.
+    pub(crate) const fn index(&self) -> usize {
+        self.index
+    }
+
     /// Returns the declared uncompressed byte count.
     #[must_use]
     pub fn uncompressed_size(&self) -> u64 {

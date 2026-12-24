@@ -126,6 +126,8 @@ create table claude_archive.import_runs (
     warnings       jsonb,
     started_at     timestamptz not null default now(),
     finished_at    timestamptz,
+    attempt_count   integer     not null default 0 check (attempt_count >= 0),
+    next_attempt_at timestamptz,
     constraint import_runs_state_check
         check (state in ('received', 'stored', 'inspecting', 'schema_detected', 'extracting',
                          'staging', 'validating', 'reconciling', 'publishing', 'completed',
@@ -134,6 +136,8 @@ create table claude_archive.import_runs (
 
 comment on table claude_archive.import_runs is
     'Import progress over one snapshot, with durable warnings for anything dropped or unknown.';
+comment on column claude_archive.import_runs.next_attempt_at is
+    'Set when an attempt starts, so a run that fails or ends the process goes behind the others.';
 
 -- Platform operation correlation is durable at raw receipt, while terminal
 -- reporting waits for the import result. Multiple operations may reuse one
@@ -236,7 +240,9 @@ create table claude_archive.conversations (
     title                    text,
     upstream_state           text        not null,
     local_backup_status      text        not null default 'reference_only',
+    external_project_id      text,
     provider_created_at      timestamptz,
+    provider_updated_at      timestamptz,
     parser_name              text,
     parser_version           text,
     content_digest           text,
@@ -254,6 +260,9 @@ create table claude_archive.conversations (
 
 comment on table claude_archive.conversations is
     'Conversation roots scoped to their account so provider ids stay distinct across accounts.';
+comment on column claude_archive.conversations.external_project_id is
+    'The project the provider named. project_id follows when that project is imported, which can be '
+    'in a later part of the same export.';
 comment on column claude_archive.conversations.local_backup_status is
     'Evidence-derived local preservation result, independent of authorization or connectivity.';
 comment on column claude_archive.conversations.content_digest is
@@ -261,6 +270,9 @@ comment on column claude_archive.conversations.content_digest is
     'version each retained export presented (XR-021 CONTRACTS.md R4-03).';
 
 create index conversations_account_idx on claude_archive.conversations (account_id);
+create index conversations_unlinked_project_idx
+    on claude_archive.conversations (account_id, external_project_id)
+    where project_id is null and external_project_id is not null;
 
 -- ---------------------------------------------------------------------------------------------
 -- messages
@@ -338,7 +350,8 @@ create table claude_archive.content_parts (
     constraint content_parts_message_index_key unique (message_id, part_index),
     constraint content_parts_kind_check
         check (part_kind in ('text', 'markdown', 'image', 'file', 'code', 'citation',
-                             'tool_call', 'tool_result', 'artifact', 'unknown'))
+                             'tool_call', 'tool_result', 'artifact', 'thinking', 'document',
+                             'attachment', 'injected_prompt', 'unknown'))
 );
 
 comment on table claude_archive.content_parts is

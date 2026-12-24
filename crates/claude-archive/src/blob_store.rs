@@ -482,13 +482,17 @@ impl BlobStore {
         expected_len: usize,
         digest_hex: &str,
     ) -> Result<bool, StoreError> {
-        let resident = fs::read(path)?;
-        let resident_len = resident.len();
-        Ok(resident_len == expected_len && Self::hex_matches(&resident, digest_hex))
+        let mut resident = fs::File::open(path)?;
+        Self::holds(&mut resident, expected_len as u64, digest_hex)
     }
 
     fn matches_file(file: &mut fs::File, reference: &BlobRef) -> Result<bool, StoreError> {
-        if file.metadata()?.len() != reference.length_bytes {
+        Self::holds(file, reference.length_bytes, &reference.digest_hex)
+    }
+
+    /// Whether `file` holds exactly this many bytes with this digest, read in bounded chunks.
+    fn holds(file: &mut fs::File, length: u64, digest_hex: &str) -> Result<bool, StoreError> {
+        if file.metadata()?.len() != length {
             return Ok(false);
         }
         let mut hasher = Sha256::new();
@@ -503,13 +507,7 @@ impl BlobStore {
             };
             hasher.update(filled_bytes);
         }
-        Ok(encode_digest(&hasher.finalize()) == reference.digest_hex)
-    }
-
-    fn hex_matches(bytes: &[u8], digest_hex: &str) -> bool {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        encode_digest(&hasher.finalize()) == digest_hex
+        Ok(encode_digest(&hasher.finalize()) == digest_hex)
     }
 
     fn reference(media_type: MediaType, digest_hex: &str, length: usize) -> BlobRef {

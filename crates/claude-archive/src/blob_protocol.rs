@@ -7,7 +7,9 @@
 //!
 //! The invariant is that no committed row references a missing blob.
 //!
-//! Acquisition order, for every transaction in this crate: the tenant lock first (the archive account id for importers, the request's tenant reference for deletion), then digest locks in ascending digest order. No path takes a digest lock and then a tenant lock, so the order has no cycle.
+//! A streamed import registers more blobs in one transaction than the lock table holds. It takes the erasure gate shared instead of the digest locks, and the eraser takes the gate exclusively before its digest lock, so the two still exclude each other.
+//!
+//! Acquisition order, for every transaction in this crate: the tenant lock first (the archive account id for importers, the request's tenant reference for deletion), then the erasure gate, then digest locks in ascending digest order. No path takes them in another order, so the order has no cycle.
 
 use std::collections::BTreeSet;
 
@@ -40,6 +42,30 @@ pub(crate) async fn blob_lock(
 ) -> Result<(), sqlx::Error> {
     sqlx::query("select pg_advisory_xact_lock(hashtextextended('blob:' || $1, 0))")
         .bind(digest_hex)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Lets a transaction register any number of blobs without a lock for each.
+///
+/// `PostgreSQL` holds every advisory lock until the transaction ends, in a table of fixed size, and a
+/// streamed import can register more blobs than that table has room for. It shares this one gate
+/// instead, and an eraser takes the gate alone before its digest lock.
+pub(crate) async fn share_erasure_gate(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("select pg_advisory_xact_lock_shared(hashtextextended('blob-erasure', 0))")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Waits until no streamed import is registering blobs, and keeps new ones out.
+pub(crate) async fn close_erasure_gate(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('blob-erasure', 0))")
         .execute(&mut **tx)
         .await?;
     Ok(())
@@ -87,7 +113,18 @@ pub async fn register(
     for reference in &ordered {
         blob_lock(tx, &reference.digest_hex).await?;
     }
-    for reference in ordered {
+    confirm(store, &ordered, staged)
+}
+
+/// Checks that every blob is present and stores a missing one again from `staged`.
+///
+/// The caller holds either the digest lock of each reference or the shared erasure gate.
+pub(crate) fn confirm(
+    store: &BlobStore,
+    references: &[&BlobRef],
+    staged: &[&[u8]],
+) -> Result<(), BlobRegistrationError> {
+    for reference in references {
         match store.locate(&reference.digest_hex) {
             Ok(_) => {}
             Err(StoreError::Missing { digest_hex }) => {

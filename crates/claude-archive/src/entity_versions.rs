@@ -44,50 +44,80 @@ impl ProjectVersion {
 /// The digest of the version of a conversation an export presented: its title, project, creation
 /// time and the ordered messages with their parts. The parser stamps and the inert unknown fields
 /// are not content, so a newer parser that reads the same conversation presents the same version.
-pub(crate) fn conversation_digest(conversation: &Conversation) -> String {
-    let messages: Vec<serde_json::Value> = conversation
+///
+/// The content goes into the hash as it is read, because one conversation can be tens of megabytes.
+pub(crate) fn conversation_digest(
+    conversation: &Conversation,
+) -> Result<String, serde_json::Error> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Substance<'a> {
+        Text(&'a str),
+        Raw(&'a serde_json::Value),
+    }
+    let messages: Vec<_> = conversation
         .messages
         .iter()
         .map(|message| {
-            let parts: Vec<serde_json::Value> = message
+            let parts: Vec<(&str, Substance<'_>)> = message
                 .content
                 .iter()
                 .map(|part| match part {
-                    ContentPart::Text { text, .. } => serde_json::json!(["text", text]),
+                    ContentPart::Text { text, .. } => ("text", Substance::Text(text)),
                     ContentPart::Markdown { markdown, .. } => {
-                        serde_json::json!(["markdown", markdown])
+                        ("markdown", Substance::Text(markdown))
                     }
-                    ContentPart::Unknown { raw, .. } => serde_json::json!(["unknown", raw]),
+                    ContentPart::Block { block, raw, .. } => (block.as_str(), Substance::Raw(raw)),
+                    ContentPart::Unknown { raw, .. } => ("unknown", Substance::Raw(raw)),
                 })
                 .collect();
-            serde_json::json!([
-                message.external_id,
-                message.parent_external_id,
-                message.role,
-                message.model,
-                message.created_at,
-                parts
-            ])
+            (
+                &message.external_id,
+                &message.parent_external_id,
+                &message.role,
+                &message.model,
+                &message.created_at,
+                parts,
+            )
         })
         .collect();
-    let content = serde_json::json!([
-        conversation.title,
-        conversation.project_external_id,
-        conversation.created_at,
-        messages
-    ]);
-    encode_hex(&Sha256::digest(content.to_string().as_bytes()))
+    let mut hasher = Hashing(Sha256::new());
+    serde_json::to_writer(
+        &mut hasher,
+        &(
+            &conversation.title,
+            &conversation.project_external_id,
+            &conversation.created_at,
+            &conversation.updated_at,
+            messages,
+        ),
+    )?;
+    Ok(encode_hex(&hasher.0.finalize()))
+}
+
+/// Feeds what is written into a hash.
+struct Hashing(Sha256);
+
+impl std::io::Write for Hashing {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Records that `export_id` observed the record and which version of it the export presented,
-/// keeps the snapshot of that version, and drops the versions no export names any longer.
+/// keeps the snapshot of that version, which is JSON text, and drops the versions no export names any longer.
 pub(crate) async fn present(
     tx: &mut Tx<'_>,
     export_id: Uuid,
     kind: &str,
     entity_id: Uuid,
     digest: &str,
-    snapshot: serde_json::Value,
+    snapshot: String,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "insert into claude_archive.export_observations
@@ -103,7 +133,7 @@ pub(crate) async fn present(
     .await?;
     sqlx::query(
         "insert into claude_archive.entity_versions
-         (entity_kind, entity_id, content_digest, snapshot) values ($1, $2, $3, $4)
+         (entity_kind, entity_id, content_digest, snapshot) values ($1, $2, $3, $4::jsonb)
          on conflict do nothing",
     )
     .bind(kind)

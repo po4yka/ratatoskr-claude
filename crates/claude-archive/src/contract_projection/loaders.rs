@@ -1,6 +1,8 @@
 //! Loaders that read the persisted import rows back as contract records, and the decision
 //! whether each record is a new fact, a changed fact or nothing.
 
+use ratatoskr_ai_archive_contracts::{AiToolCall, AiToolName, AiToolOutcome, AiToolResult};
+
 use super::*;
 
 pub(super) const CONVERSATION_ADDED: &str = "ai_archive.conversation.added.v1";
@@ -27,6 +29,7 @@ type ConversationRow = (
     String,
     Option<String>,
     Option<Uuid>,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -269,6 +272,51 @@ fn decide<T: PartialEq>(latest: Option<T>, current: &T) -> Decision {
     }
 }
 
+/// The conversations an export observed, in the order their facts are announced.
+pub(super) async fn observed_conversations(
+    transaction: &mut Transaction<'_, Postgres>,
+    export_id: Uuid,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select c.conversation_id from claude_archive.conversations c
+         join claude_archive.export_observations o
+           on o.subject_kind = 'conversation' and o.subject_id = c.conversation_id
+         where o.export_id = $1 order by c.external_conversation_id",
+    )
+    .bind(export_id)
+    .fetch_all(&mut **transaction)
+    .await
+}
+
+/// How large a conversation is before it is loaded.
+pub(super) struct ConversationSize {
+    pub(super) messages: u32,
+    /// The bytes that its fact carries for certain. JSON escapes only add to them.
+    pub(super) bytes: usize,
+}
+
+pub(super) async fn conversation_size(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+) -> Result<ConversationSize, sqlx::Error> {
+    let (messages, bytes): (i64, i64) = sqlx::query_as(
+        "select count(distinct m.message_id),
+                coalesce(sum(coalesce(octet_length(p.body), 0)
+                    + case when p.part_kind = 'unknown'
+                           then coalesce(octet_length(p.payload::text), 0) else 0 end), 0)::bigint
+         from claude_archive.messages m
+         left join claude_archive.content_parts p on p.message_id = m.message_id
+         where m.conversation_id = $1",
+    )
+    .bind(conversation_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    Ok(ConversationSize {
+        messages: u32::try_from(messages).unwrap_or(u32::MAX),
+        bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
+    })
+}
+
 pub(super) async fn load_conversations(
     transaction: &mut Transaction<'_, Postgres>,
     export_id: Uuid,
@@ -280,6 +328,9 @@ pub(super) async fn load_conversations(
     let rows: Vec<ConversationRow> = sqlx::query_as(concat!(
         "select c.conversation_id, c.external_conversation_id, c.title, c.project_id,
                 to_char(c.provider_created_at at time zone 'UTC', ",
+        timestamp_text!(),
+        "),
+                to_char(c.provider_updated_at at time zone 'UTC', ",
         timestamp_text!(),
         "),
                 c.parser_name, c.parser_version
@@ -294,7 +345,7 @@ pub(super) async fn load_conversations(
     .fetch_all(&mut **transaction)
     .await?;
     let mut conversations = Vec::new();
-    for (conversation_id, external, title, project_id, created, name, version) in rows {
+    for (conversation_id, external, title, project_id, created, updated, name, version) in rows {
         let Some(stamp) = stamp(name, version)? else {
             tracing::warn!(
                 class = "conversation_unstamped",
@@ -319,7 +370,7 @@ pub(super) async fn load_conversations(
                 .as_deref()
                 .and_then(|value| AiTitle::parse(value).ok()),
             provider_created_at: instant(created),
-            provider_updated_at: None,
+            provider_updated_at: instant(updated),
             messages: messages.messages,
             content_digest,
             parser_name: stamp.0,
@@ -362,8 +413,14 @@ async fn load_messages(
         .await?;
     let message_ids: Vec<Uuid> = rows.iter().map(|row| row.0).collect();
     let part_rows: Vec<(Uuid, String, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
-        "select message_id, part_kind, body, payload from claude_archive.content_parts
-             where message_id = any($1) order by message_id, part_index",
+        "select message_id, part_kind, body,
+                case when payload is null or part_kind = 'unknown' then payload
+                     when part_kind in ('tool_call', 'tool_result') then jsonb_build_object(
+                         'id', coalesce(payload -> 'tool_use_id', payload -> 'id'),
+                         'name', payload -> 'name', 'is_error', payload -> 'is_error')
+                     else jsonb_build_object('byte_size', octet_length(payload::text)) end
+         from claude_archive.content_parts
+         where message_id = any($1) order by message_id, part_index",
     )
     .bind(&message_ids)
     .fetch_all(&mut **transaction)
@@ -373,7 +430,7 @@ async fn load_messages(
         parts
             .entry(message_id)
             .or_default()
-            .push(content_part(&kind, body, payload));
+            .push(content_part(&kind, body.as_deref(), payload));
     }
     let parents: HashMap<Uuid, Option<Uuid>> = rows.iter().map(|row| (row.0, row.2)).collect();
     let represented: HashSet<Uuid> = rows
@@ -462,16 +519,51 @@ fn author_role(role: &str) -> Option<AiAuthorRole> {
 
 /// One persisted part as a contract part. A part the contract grammar cannot hold travels
 /// verbatim as an unknown part instead of being dropped or rewritten.
+///
+/// A block that is not prose is named without its content: a tool result or a pasted file can be
+/// larger than a fact may be, and the archive keeps it.
 fn content_part(
     kind: &str,
-    body: Option<String>,
+    body: Option<&str>,
     payload: Option<serde_json::Value>,
 ) -> AiContentPart {
-    if let Some(raw) = payload.filter(|_| kind == "unknown") {
-        return AiContentPart::Unknown(raw);
+    let Some(payload) = payload else {
+        return prose_part(kind, body.unwrap_or_default());
+    };
+    if kind == "unknown" {
+        return AiContentPart::Unknown(payload);
     }
-    let text = body.unwrap_or_default();
-    match (kind, AiText::parse(&text)) {
+    let field = |name: &str| payload.get(name).and_then(serde_json::Value::as_str);
+    let tool_call_id = field("id").and_then(|id| EntityLocalId::parse(id).ok());
+    let tool_name = field("name").and_then(|name| AiToolName::parse(name).ok());
+    match (kind, tool_name) {
+        ("tool_call", Some(tool_name)) => AiContentPart::ToolCall {
+            tool_call: AiToolCall {
+                tool_call_id,
+                tool_name,
+            },
+        },
+        ("tool_result", _) => AiContentPart::ToolResult {
+            tool_result: AiToolResult {
+                tool_call_id,
+                outcome: if payload.get("is_error") == Some(&serde_json::Value::Bool(true)) {
+                    AiToolOutcome::Failed
+                } else {
+                    AiToolOutcome::Succeeded
+                },
+                output_text: None,
+            },
+        },
+        _ => AiContentPart::Unknown(serde_json::json!({
+            "part_kind": "withheld_part",
+            "source_kind": kind,
+            "byte_size": payload.get("byte_size"),
+        })),
+    }
+}
+
+fn prose_part(kind: &str, text: &str) -> AiContentPart {
+    match (kind, AiText::parse(text)) {
         ("text", Ok(text)) => AiContentPart::Text { text },
         ("markdown", Ok(markdown)) => AiContentPart::Markdown { markdown },
         _ => AiContentPart::Unknown(serde_json::json!({
@@ -590,8 +682,12 @@ pub(super) async fn load_artifacts(
             "digest": {"algorithm": "sha256", "hex": hex},
             "media_type": media_type,
             "length_bytes": length,
-        }))
-        .map_err(|_| ArchiveEventError::Identifier)?;
+        }));
+        let Ok(content_blob) = content_blob else {
+            // A provider type the contract does not accept as a media type.
+            omitted.artifacts += 1;
+            continue;
+        };
         let Ok(external_artifact_id) = EntityLocalId::parse(&external) else {
             omitted.artifacts += 1;
             continue;

@@ -47,9 +47,50 @@ pub struct CompletenessCounts {
     pub locally_backed_up_entities: u64,
     /// Entities known upstream without verified local preservation evidence.
     pub reference_only_entities: u64,
+    /// Records, or damaged entries, that could not be read or stored.
+    pub unreadable_records: u64,
+    /// Supplied times that are no RFC 3339 instant.
+    pub unreadable_times: u64,
+    /// Archive entries that belong to no known part of an export.
+    pub unknown_files: u64,
+    /// Uploaded files the export names without their bytes.
+    pub missing_uploads: u64,
+    /// Artifact versions whose text could not be rebuilt.
+    pub unresolved_artifact_versions: u64,
+    /// Messages whose parent is not in their conversation.
+    pub unlinked_messages: u64,
+    /// Characters no database text can hold, each replaced by U+FFFD.
+    pub replaced_characters: u64,
+    /// Listed parts of the export that no received archive is proven to be.
+    pub unconfirmed_parts: u64,
 }
 
 impl CompletenessCounts {
+    /// The counts as the stored report holds them.
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "projects": self.projects,
+            "project_instructions": self.project_instructions,
+            "knowledge_references": self.knowledge_references,
+            "verified_knowledge_files": self.verified_knowledge_files,
+            "missing_knowledge_files": self.missing_knowledge_files,
+            "quarantined_knowledge_files": self.quarantined_knowledge_files,
+            "conversations": self.conversations,
+            "messages": self.messages,
+            "unknown_variants": self.unknown_variants,
+            "locally_backed_up_entities": self.locally_backed_up_entities,
+            "reference_only_entities": self.reference_only_entities,
+            "unreadable_records": self.unreadable_records,
+            "unreadable_times": self.unreadable_times,
+            "unknown_files": self.unknown_files,
+            "missing_uploads": self.missing_uploads,
+            "unresolved_artifact_versions": self.unresolved_artifact_versions,
+            "unlinked_messages": self.unlinked_messages,
+            "replaced_characters": self.replaced_characters,
+            "unconfirmed_parts": self.unconfirmed_parts,
+        })
+    }
+
     /// Counts independently derived local backup statuses for report surfaces.
     #[must_use]
     pub fn from_backup_statuses(statuses: impl IntoIterator<Item = LocalBackupStatus>) -> Self {
@@ -122,6 +163,7 @@ impl ArchiveCompletenessReport {
             }
         }
 
+        warnings.extend(warnings_for(&counts));
         let status = status_for(&counts);
         Self {
             archive_identity: archive_identity.into(),
@@ -182,8 +224,27 @@ fn counts_for(parsed: &ParsedExport) -> CompletenessCounts {
             .map(|conversation| count(conversation.messages.len()))
             .sum(),
         unknown_variants: unknown_variants(parsed),
+        unreadable_times: unreadable_times(parsed),
         ..CompletenessCounts::default()
     }
+}
+
+fn unreadable_times(parsed: &ParsedExport) -> u64 {
+    let times = parsed.conversations.iter().flat_map(|conversation| {
+        [&conversation.created_at, &conversation.updated_at]
+            .into_iter()
+            .chain(
+                conversation
+                    .messages
+                    .iter()
+                    .map(|message| &message.created_at),
+            )
+    });
+    count(
+        times
+            .filter(|time| crate::provider_time::is_unreadable(time.as_deref()))
+            .count(),
+    )
 }
 
 fn next_outcome<'a>(
@@ -221,7 +282,8 @@ fn unknown_variants(parsed: &ParsedExport) -> u64 {
         let message_fields = conversation.messages.iter().flat_map(|message| {
             let content_fields = message.content.iter().map(|part| match part {
                 ContentPart::Text { unknown_fields, .. }
-                | ContentPart::Markdown { unknown_fields, .. } => count(unknown_fields.len()),
+                | ContentPart::Markdown { unknown_fields, .. }
+                | ContentPart::Block { unknown_fields, .. } => count(unknown_fields.len()),
                 ContentPart::Unknown { .. } => 1,
             });
             std::iter::once(count(message.unknown_fields.len())).chain(content_fields)
@@ -234,10 +296,44 @@ fn unknown_variants(parsed: &ParsedExport) -> u64 {
         + conversation_fields.sum::<u64>()
 }
 
-fn status_for(counts: &CompletenessCounts) -> CompletenessStatus {
-    if counts.missing_knowledge_files > 0 || counts.quarantined_knowledge_files > 0 {
+/// One warning for each kind of loss that `counts` show, apart from the knowledge files, whose
+/// warnings name the cause of each file.
+pub(crate) fn warnings_for(counts: &CompletenessCounts) -> Vec<CompletenessWarning> {
+    [
+        (counts.unreadable_records, "records_unreadable"),
+        (counts.unreadable_times, "times_unreadable"),
+        (counts.unknown_files, "files_unknown"),
+        (counts.missing_uploads, "uploads_missing"),
+        (
+            counts.unresolved_artifact_versions,
+            "artifact_versions_unresolved",
+        ),
+        (counts.unlinked_messages, "messages_unlinked"),
+        (counts.replaced_characters, "characters_replaced"),
+        (counts.unconfirmed_parts, "parts_unconfirmed"),
+    ]
+    .into_iter()
+    .filter(|(found, _)| *found > 0)
+    .map(|(_, code)| warning(code))
+    .collect()
+}
+
+/// The conservative status that `counts` allow.
+pub(crate) fn status_for(counts: &CompletenessCounts) -> CompletenessStatus {
+    if counts.missing_knowledge_files > 0
+        || counts.quarantined_knowledge_files > 0
+        || counts.missing_uploads > 0
+    {
         CompletenessStatus::AssetsPartial
-    } else if counts.unknown_variants > 0 {
+    } else if counts.unknown_variants > 0
+        || counts.unreadable_records > 0
+        || counts.unreadable_times > 0
+        || counts.unknown_files > 0
+        || counts.unresolved_artifact_versions > 0
+        || counts.unlinked_messages > 0
+        || counts.replaced_characters > 0
+        || counts.unconfirmed_parts > 0
+    {
         CompletenessStatus::StructurallyPartial
     } else {
         CompletenessStatus::Complete
@@ -259,7 +355,7 @@ fn warning(code: &str) -> CompletenessWarning {
     }
 }
 
-fn add_counts(total: &mut CompletenessCounts, addition: &CompletenessCounts) {
+pub(crate) fn add_counts(total: &mut CompletenessCounts, addition: &CompletenessCounts) {
     total.projects = total.projects.saturating_add(addition.projects);
     total.project_instructions = total
         .project_instructions
@@ -287,6 +383,28 @@ fn add_counts(total: &mut CompletenessCounts, addition: &CompletenessCounts) {
     total.reference_only_entities = total
         .reference_only_entities
         .saturating_add(addition.reference_only_entities);
+    total.unreadable_records = total
+        .unreadable_records
+        .saturating_add(addition.unreadable_records);
+    total.unreadable_times = total
+        .unreadable_times
+        .saturating_add(addition.unreadable_times);
+    total.unknown_files = total.unknown_files.saturating_add(addition.unknown_files);
+    total.missing_uploads = total
+        .missing_uploads
+        .saturating_add(addition.missing_uploads);
+    total.unresolved_artifact_versions = total
+        .unresolved_artifact_versions
+        .saturating_add(addition.unresolved_artifact_versions);
+    total.unlinked_messages = total
+        .unlinked_messages
+        .saturating_add(addition.unlinked_messages);
+    total.replaced_characters = total
+        .replaced_characters
+        .saturating_add(addition.replaced_characters);
+    total.unconfirmed_parts = total
+        .unconfirmed_parts
+        .saturating_add(addition.unconfirmed_parts);
 }
 
 fn most_conservative(left: CompletenessStatus, right: CompletenessStatus) -> CompletenessStatus {

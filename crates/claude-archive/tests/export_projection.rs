@@ -261,6 +261,7 @@ fn content_stamp(part: &ContentPart) -> &ParserStamp {
     match part {
         ContentPart::Text { parser, .. }
         | ContentPart::Markdown { parser, .. }
+        | ContentPart::Block { parser, .. }
         | ContentPart::Unknown { parser, .. } => parser,
     }
 }

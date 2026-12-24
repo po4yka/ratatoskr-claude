@@ -19,6 +19,9 @@ The whole inventory is checked before any entry is extracted. A refusal is typed
 | Total uncompressed bytes | `RATATOSKR__LIMITS__MAX_TOTAL_EXTRACTED_BYTES` | 10 GiB, at least the entry limit |
 | Compression ratio | `RATATOSKR__LIMITS__MAX_COMPRESSION_RATIO` | 100 |
 
+The parser has one more limit, for a single record: `RATATOSKR__LIMITS__MAX_RECORD_BYTES`, see
+[Claude consumer export](claude-consumer-export.md).
+
 ## Extraction
 
 - Extraction streams an accepted inventory into the service's own blob store. The per-entry and
@@ -26,8 +29,8 @@ The whole inventory is checked before any entry is extracted. A refusal is typed
 - An entry that passes a limit returns the typed limit outcome and leaves no complete `BlobRef`.
 - Each stored entry has one record: its `BlobRef`, the SHA-256 of the raw archive, the validated entry path
   and a disposition. Reading the `BlobRef` back returns exactly the entry's bytes.
-- The import worker does not extract every entry today. It reads the first `.json` entry of the accepted
-  inventory as parser evidence and keeps that one entry in `extracted_artifacts`.
+- The import worker extracts no entry of a Claude consumer export: it reads the entries from the raw archive as a
+  stream. From a synthetic export it reads the first `.json` entry and keeps it in `extracted_artifacts`.
 
 ## Media classes
 

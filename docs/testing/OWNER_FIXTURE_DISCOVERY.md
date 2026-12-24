@@ -1,7 +1,8 @@
 # Owner fixture discovery and golden admission
 
-Real Claude exports are private evidence, never repository fixtures. An owner who wants a new
-provider shape supported keeps the original export in access-controlled local storage, records
+Real Claude exports are private evidence, never repository fixtures. The shape that public sources
+describe is supported without this procedure. An owner who wants a shape supported that they do not
+describe keeps the original export in access-controlled local storage, records
 explicit consent and source/license authority, and runs production archive inspection without
 copying raw bytes, names, account identifiers, message bodies, file contents, or digests into an
 issue, log, terminal transcript, CI artifact, or pull request.

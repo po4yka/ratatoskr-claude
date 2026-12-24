@@ -9,7 +9,8 @@ flattening or misrepresenting content.
   message owner when the export names one, the parser stamp and the raw record.
 - Every observed version is a separate immutable record with the provider revision id and, when supplied,
   its predecessor. An available payload goes through the blob store and is exposed only as a verified
-  `BlobRef` with hash and length.
+  `BlobRef` with hash and length. A payload that is text of the export itself is covered by the verified digest of
+  the raw archive and needs no declared digest.
 - Snapshots reconcile by Artifact identity and version identity. A repeated observation adds nothing, a
   changed version is added beside the earlier ones, and a replay gives the same chain.
 - An Artifact that is absent from a later snapshot is not deleted, and no version is removed.

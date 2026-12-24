@@ -18,8 +18,14 @@ import stays finished. Operators see the state in `claude_archive.import_runs`.
 
 ## The import worker
 
-- A bounded worker, one run per pass, takes the oldest unfinished import: verify the raw bytes, inspect,
-  select the parser, parse, ingest knowledge files, persist, report.
+- A bounded worker, one run per pass: verify the raw bytes, inspect, select the parser, parse, ingest knowledge
+  files, persist, report.
+- It takes the run that waits longest. `attempt_count` and `next_attempt_at` are written before an attempt
+  starts, so a run that fails, or ends the process, goes behind the others. It may start again at once after the
+  first attempt, then 5 seconds after the start of the last one and twice as long each time, up to 5 minutes.
+  One bad archive therefore blocks no other.
+- A [Claude consumer export](claude-consumer-export.md) is persisted record by record inside the final
+  transaction, and a record that cannot be stored does not end it.
 - Durable points are the receipt (`received`) and the final transaction, which writes the records, the
   completeness report, the terminal state, the facts and the operation reports together. The worker records no
   state in between, so after a stop it starts the import again from the preserved bytes, without a new upload.
@@ -27,9 +33,10 @@ import stays finished. Operators see the state in `claude_archive.import_runs`.
   `partial`. Counts are the observed ones. Missing or malformed evidence stays failed or explicitly
   incomplete.
 - Invalid evidence ends `failed` with the warning `claude.archive.invalid`. A storage or database error does
-  not: the run keeps its state and the next pass tries again.
+  not: the run keeps its state and a later pass tries again.
+- An export that was received for an organization ends `failed`, because no parser reads one yet.
 - A permanent failure is logged at WARN with the run id and a closed class: `archive_invalid`,
   `parse_failed`, `reparse_conflict`, `encode_failed`, `artifact_conflict`, `blob_invalid` or `import_failed`.
 
 Tests: `crates/claude-archive/tests/import_state.rs`, `crates/claude-archive/tests/import_failure.rs`,
-`services/claude-archive/tests/boot.rs`.
+`crates/claude-archive/tests/claude_export_import.rs`, `services/claude-archive/tests/boot.rs`.

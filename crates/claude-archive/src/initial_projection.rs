@@ -102,7 +102,7 @@ pub(crate) async fn persist_initial_projection(
             entity_versions::PROJECT,
             project_id,
             &digest,
-            serde_json::to_value(&version)?,
+            serde_json::to_string(&version)?,
         )
         .await?;
         let files = plan
@@ -115,6 +115,16 @@ pub(crate) async fn persist_initial_projection(
             persist_source(tx, plan.export_id, project_id, file, outcome).await?;
         }
         refresh_backup_status(tx, project_id).await?;
+        // The conversations of this project may have come in an earlier file or part.
+        sqlx::query(
+            "update claude_archive.conversations set project_id = $3
+             where account_id = $1 and external_project_id = $2 and project_id is null",
+        )
+        .bind(plan.tenant_id)
+        .bind(&project.external_id)
+        .bind(project_id)
+        .execute(&mut **tx)
+        .await?;
     }
     apply_conversations(tx, plan).await?;
     Ok(())

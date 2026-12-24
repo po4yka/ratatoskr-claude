@@ -1,8 +1,8 @@
-# Consumer export parser
+# Synthetic export parser
 
-Turns the documented synthetic Claude consumer export into normalized records and keeps what it cannot
-interpret. No real provider schema is supported until an owner-derived fixture is admitted; see
-[owner fixture discovery](owner-fixture-discovery.md).
+Turns the documented synthetic export into normalized records and keeps what it cannot interpret. Tests and
+local runs use it. The export that the provider sends is read by the parser of the
+[Claude consumer export](claude-consumer-export.md).
 
 ## Input
 
@@ -19,7 +19,8 @@ Each supported source record and relationship appears exactly once, in source or
 - **Project knowledge reference:** provider id, project id, filename, declared media type, optional declared
   digest and optional bytes. It claims no local backup before
   [ingest](project-knowledge-files.md).
-- **Conversation:** provider id, optional project, title, messages.
+- **Conversation:** provider id, optional project, title, messages. A creation time in any RFC 3339 form is
+  read; another value is left out and counted.
 - **Message:** provider id, optional parent, role, model, timestamp and ordered content parts.
 - **Artifact:** provider id, type, optional title and language, version evidence and its project,
   conversation or message. Its content is never flattened into message text.

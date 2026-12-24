@@ -40,6 +40,7 @@ impl ParserExecutor for FixedParser {
                     project_external_id: None,
                     title: format!("shape-{}", self.version),
                     created_at: None,
+                    updated_at: None,
                     messages: Vec::new(),
                     parser: stamp,
                     unknown_fields: Vec::new(),
@@ -60,6 +61,7 @@ fn limits() -> Limits {
         max_entry_bytes: 1_048_576,
         max_total_extracted_bytes: 2_097_152,
         max_compression_ratio: 100,
+        max_record_bytes: 1_048_576,
     }
 }
 
