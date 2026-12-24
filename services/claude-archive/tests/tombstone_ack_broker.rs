@@ -24,7 +24,7 @@ use ratatoskr_claude_archive::{
 };
 use ratatoskr_claude_archive_service::RuntimeState;
 use ratatoskr_claude_archive_service::deletion_acks::{
-    AcksSummary, DURABLE, FILTER_SUBJECT, attach, consume_deletion_acks,
+    AcksSummary, DURABLE, consume_deletion_acks,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -115,7 +115,7 @@ impl Rig {
         metrics();
         let broker = Broker::authorized().expect("a broker with only the Claude stanza starts");
         broker
-            .provision_durable(DURABLE, FILTER_SUBJECT, Duration::from_secs(1))
+            .provision_durable(DURABLE.name, DURABLE.filter_subject, Duration::from_secs(1))
             .await
             .expect("the stream and the durable are provisioned as Edge does");
         let db = TestDatabase::create().await.expect("a disposable database");
@@ -205,7 +205,8 @@ impl Rig {
         let client = connect_event_bus(&self.broker.url(), &self.broker.service_seed)
             .await
             .expect("the Claude identity connects");
-        let consumer = attach(&jetstream::new(client))
+        let consumer = DURABLE
+            .attach(&jetstream::new(client))
             .await
             .expect("the Edge-provisioned durable is found and matches its spec");
         let pool = self.pool().clone();
@@ -399,7 +400,7 @@ async fn acknowledgements_for_no_row_and_garbage_are_consumed_without_effect() {
         .state
         .last_sequence;
     let info = stream
-        .get_consumer::<jetstream::consumer::pull::Config>(DURABLE)
+        .get_consumer::<jetstream::consumer::pull::Config>(DURABLE.name)
         .await
         .expect("the durable exists")
         .cached_info()

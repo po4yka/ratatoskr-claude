@@ -7,7 +7,7 @@ import stays finished. Operators see the state in `claude_archive.import_runs`.
 
 `received` → `stored` → `inspecting` → `schema_detected` → `extracting` → `staging` → `validating` →
 `reconciling` → `publishing` → `completed`. From every non-terminal state a run may also end as `partial`,
-`failed` or `quarantined`. Those three and `completed` are terminal and have no way out.
+`failed`, `quarantined` or [`cancelled`](import-cancel.md). Those four and `completed` are terminal and have no way out.
 
 ## Guarded transitions
 

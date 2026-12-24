@@ -161,7 +161,8 @@ Platform sessions; client collections and tags; browser automation; ChatGPT data
 13. **Facts commit with their rows.** Rows and outbox rows share one transaction, and handlers accept
     redelivery. Facts use the contract types and carry provenance, never a raw archive or a secret.
 14. **Deletion runs rows, bytes, completion.** It writes a tombstone for each recorded owner and asks
-    Edge to erase the published copies. Blob registration and erasure take the same digest lock.
+    Edge to erase the published copies. Blob registration and erasure take the same digest lock, and a
+    streamed import shares the erasure gate that the eraser takes alone first.
 15. **One owned schema.** No cross-schema write or foreign key. `schema.sql` keeps raw records apart
     from projections and refers to large bytes by blob reference.
 16. **Private content stays private.** Titles, text, file names, archive paths, organization names,

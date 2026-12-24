@@ -131,7 +131,7 @@ create table claude_archive.import_runs (
     constraint import_runs_state_check
         check (state in ('received', 'stored', 'inspecting', 'schema_detected', 'extracting',
                          'staging', 'validating', 'reconciling', 'publishing', 'completed',
-                         'partial', 'failed', 'quarantined'))
+                         'partial', 'failed', 'quarantined', 'cancelled'))
 );
 
 comment on table claude_archive.import_runs is
@@ -149,6 +149,16 @@ create table claude_archive.platform_operation_imports (
     created_at   timestamptz not null default now(),
     reported_at  timestamptz
 );
+
+create table claude_archive.operation_cancels (
+    operation_id uuid        primary key,
+    tenant_ref   text        not null,
+    requested_at timestamptz not null default now()
+);
+
+comment on table claude_archive.operation_cancels is
+    'Cancels of Platform that are not applied yet. An operation that never arrives here is dropped '
+    'after a day, so there is no foreign key.';
 
 -- ---------------------------------------------------------------------------------------------
 -- projects

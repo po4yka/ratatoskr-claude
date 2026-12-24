@@ -136,6 +136,40 @@ pub(crate) fn confirm(
     Ok(())
 }
 
+/// How many digests one transaction of [`erase_unreferenced`] locks.
+const ERASE_BATCH: usize = 100;
+
+/// Erases each blob among `digests` that no row names: the bytes of an import that was stopped.
+///
+/// # Errors
+///
+/// Returns [`BlobRegistrationError`] when a lock or the store fails. A repeated call is safe.
+pub(crate) async fn erase_unreferenced(
+    pool: &sqlx::PgPool,
+    store: &BlobStore,
+    digests: BTreeSet<String>,
+) -> Result<(), BlobRegistrationError> {
+    let digests: Vec<String> = digests.into_iter().collect();
+    for batch in digests.chunks(ERASE_BATCH) {
+        let mut tx = pool.begin().await?;
+        close_erasure_gate(&mut tx).await?;
+        for digest in batch {
+            blob_lock(&mut tx, digest).await?;
+        }
+        let keys: Vec<String> = batch.iter().map(|hex| format!("sha256/{hex}")).collect();
+        let named = referenced_among(&mut tx, &keys).await?;
+        for (digest, key) in batch.iter().zip(&keys) {
+            if !named.contains(key)
+                && let Ok(blob) = store.locate(digest)
+            {
+                let _erased = store.erase(&blob)?;
+            }
+        }
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 /// Stores the bytes of `reference` again from the staged bytes that hash to its digest.
 fn restore(
     store: &BlobStore,

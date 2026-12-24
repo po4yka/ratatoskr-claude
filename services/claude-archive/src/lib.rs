@@ -38,8 +38,10 @@ use tokio_util::io::SyncIoBridge;
 use uuid::Uuid;
 
 pub mod deletion_acks;
+pub mod durable;
 mod fault;
 pub mod lifecycle_commands;
+pub mod operation_cancels;
 pub mod operator_commands;
 
 /// No probe of this dependency has answered yet.
@@ -66,6 +68,7 @@ pub struct RuntimeState {
     blob_store: AtomicU8,
     operation_report_publisher: AtomicU8,
     deletion_ack_consumer: AtomicU8,
+    operation_cancel_consumer: AtomicU8,
     initial_import_worker: AtomicU8,
 }
 
@@ -135,6 +138,14 @@ impl RuntimeState {
         );
     }
 
+    /// Records whether the consumer of Platform's cancels is attached to its durable.
+    pub fn set_operation_cancel_consumer_ready(&self, ready: bool) {
+        self.operation_cancel_consumer.store(
+            if ready { COMPONENT_UP } else { COMPONENT_DOWN },
+            Ordering::Release,
+        );
+    }
+
     /// Records whether the restart-safe initial import loop completed its latest pass.
     pub fn set_initial_import_worker_ready(&self, ready: bool) {
         self.initial_import_worker.store(
@@ -158,6 +169,7 @@ impl RuntimeState {
             && dependencies_up(&self.blob_store)
             && dependencies_up(&self.operation_report_publisher)
             && dependencies_up(&self.deletion_ack_consumer)
+            && dependencies_up(&self.operation_cancel_consumer)
             && dependencies_up(&self.initial_import_worker)
     }
 
@@ -192,6 +204,10 @@ impl RuntimeState {
                 CheckName::OperationReportPublisher,
             ),
             (&self.deletion_ack_consumer, CheckName::DeletionAckConsumer),
+            (
+                &self.operation_cancel_consumer,
+                CheckName::OperationCancelConsumer,
+            ),
             (&self.initial_import_worker, CheckName::InitialImportWorker),
         ] {
             if probe.load(Ordering::Acquire) == COMPONENT_ABSENT {
@@ -246,6 +262,8 @@ pub enum CheckName {
     Drain,
     /// The restart-safe initial import loop completed its latest bounded pass.
     InitialImportWorker,
+    /// The consumer of Platform's cancels is attached to its durable.
+    OperationCancelConsumer,
     /// The authenticated terminal-report publisher can use its subject.
     OperationReportPublisher,
     /// Configuration, telemetry and every configured listener are up.

@@ -30,8 +30,9 @@ How the `ratatoskr-claude-archive` process starts, what it reports about its hea
 - `/health/live` answers `200` with `{"state":"live","role":"archive"}` while the process runs. It consults no
   dependency.
 - `/health/ready` answers `200` with state `ready`, or `503` with state `not_ready`. Its check list names what
-  failed: `startup`, `drain`, `database`, `blob_store`, `initial_import_worker`, `operation_report_publisher` and
-  `deletion_ack_consumer`.
+  failed: `startup`, `drain`, `database`, `blob_store`, `initial_import_worker`, `operation_report_publisher`,
+  `deletion_ack_consumer` and `operation_cancel_consumer`.
+- A configured consumer must be attached to its durable.
 - The import worker must have completed its last pass. A configured publisher must have authenticated authority
   on its subjects: a failed or denied publication keeps the outbox row and keeps readiness false until a later
   pass publishes.
