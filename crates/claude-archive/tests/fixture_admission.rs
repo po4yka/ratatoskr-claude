@@ -32,6 +32,11 @@ fn fixture_admission_rejects_raw_private_or_unapproved_candidates()
             manifest["reviews"]["owner_approval"] = false.into();
         })
     })?;
+    assert_rejected("unknown_mode", |root| {
+        update_manifest(root, |manifest| {
+            manifest["acquisition_mode"] = "legacy_import".into();
+        })
+    })?;
     assert_rejected("nondeterministic", |root| {
         std::fs::write(root.join("expected-structure.json"), br#"{"records":2}"#)
     })?;

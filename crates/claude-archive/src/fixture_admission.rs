@@ -264,14 +264,7 @@ fn inspect_manifest(
     {
         findings.push("manifest_identifier_invalid".to_owned());
     }
-    if !matches!(
-        manifest.acquisition_mode.as_str(),
-        "consumer_export"
-            | "organization_export"
-            | "compliance_api"
-            | "manual_conversation_capture"
-            | "legacy_import"
-    ) {
+    if crate::AcquisitionMode::parse(&manifest.acquisition_mode).is_none() {
         findings.push("acquisition_mode_invalid".to_owned());
     }
     if !manifest.synthetic_only {

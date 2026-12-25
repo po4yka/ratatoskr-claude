@@ -817,3 +817,36 @@ async fn failed_operation_report_publication_leaves_the_outbox_row_pending() {
 
     db.cleanup().await.expect("cleanup succeeds");
 }
+
+/// No data of an earlier system is imported, so no mode names one.
+#[tokio::test]
+async fn the_code_and_the_schema_know_the_same_acquisition_modes() {
+    let database = TestDatabase::create().await.expect("a disposable database");
+    let check: String = sqlx::query_scalar(
+        "select pg_get_constraintdef(oid) from pg_constraint
+         where conname = 'exports_acquisition_check'",
+    )
+    .fetch_one(database.database.pool())
+    .await
+    .expect("the check is readable");
+    database.cleanup().await.expect("cleanup succeeds");
+    // The definition quotes each value as 'value'::text.
+    let allowed: Vec<&str> = check.split('\'').skip(1).step_by(2).collect();
+
+    assert_eq!(
+        allowed,
+        [
+            "consumer_export",
+            "organization_export",
+            "compliance_api",
+            "manual_conversation_capture"
+        ]
+    );
+    for mode in allowed {
+        assert_eq!(
+            AcquisitionMode::parse(mode).map(AcquisitionMode::as_str),
+            Some(mode)
+        );
+    }
+    assert_eq!(AcquisitionMode::parse("legacy_import"), None);
+}

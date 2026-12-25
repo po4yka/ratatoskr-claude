@@ -9,8 +9,8 @@ change. `docs/ARCHITECTURE.md` describes the target model; this file says what m
 
 ### Acquisition
 
-The modes in `receipt.rs` are `ConsumerExport`, `OrganizationExport`, `ComplianceApi`,
-`ManualConversationCapture` and `LegacyImport`.
+The modes in `receipt.rs` are `ConsumerExport`, `OrganizationExport`, `ComplianceApi` and
+`ManualConversationCapture`.
 
 - Record the account, organization or workspace identity where it is available.
 - Record the requested, received, imported and provider-event times separately, because they answer

@@ -378,9 +378,12 @@ async fn receive(
 
 /// The mapped archive account, the declared archive identity and the operation of one receipt.
 ///
-/// A missing or malformed claim is `Unauthenticated`; a well-formed claim set for a Platform user
+/// The user can send the archive through an export agent or in a browser session of the web client.
+/// Only the agent has a device, so that claim can be absent. It never decides who owns the archive.
+///
+/// A malformed claim, or another one that is missing, is `Unauthenticated`; a well-formed claim set for a Platform user
 /// that is not in the configured mapping is `AccountUnmapped`, which is the user's to fix and never
-/// a failure of the device credential.
+/// a failure of the session or device.
 fn platform_claims(
     state: &PlatformReceiptState,
     headers: &HeaderMap,
@@ -388,12 +391,17 @@ fn platform_claims(
     let header = |name: &'static str| headers.get(name)?.to_str().ok();
     let well_formed = || {
         let user_id = header(HEADER_USER_ID)?.parse::<Uuid>().ok()?;
-        let _device_id = header(HEADER_DEVICE_ID)?.parse::<Uuid>().ok()?;
+        let device_is_valid = headers.get_all(HEADER_DEVICE_ID).iter().all(|value| {
+            value
+                .to_str()
+                .is_ok_and(|device| device.parse::<Uuid>().is_ok())
+        });
         let correlation = header(HEADER_CORRELATION_ID)?;
         let operation_id = header(HEADER_OPERATION_ID)?.parse::<Uuid>().ok()?;
         let sha256 = header(HEADER_ARCHIVE_SHA256)?;
         let byte_size = header(HEADER_ARCHIVE_BYTE_SIZE)?.parse::<u64>().ok()?;
-        let valid = !correlation.is_empty()
+        let valid = device_is_valid
+            && !correlation.is_empty()
             && correlation.len() <= 200
             && byte_size != 0
             && sha256.len() == 64

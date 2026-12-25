@@ -112,7 +112,7 @@ create table claude_archive.exports (
     constraint exports_scope_check check (num_nonnulls(account_ref, organization_ref) = 1),
     constraint exports_acquisition_check
         check (acquisition in ('consumer_export', 'organization_export', 'compliance_api',
-                               'manual_conversation_capture', 'legacy_import'))
+                               'manual_conversation_capture'))
 );
 
 create unique index exports_account_archive_hash_key

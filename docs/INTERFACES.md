@@ -2,7 +2,7 @@
 
 ## Inbound
 
-Platform/device archive receipt, import/retry/cancel/reparse, portable export, privacy delete, optional organization/Compliance cursor/pull commands, and operation context.
+Platform archive receipt (from a device or a browser session), import/retry/cancel/reparse, portable export, privacy delete, optional organization/Compliance cursor/pull commands, and operation context.
 
 ## Outbound
 

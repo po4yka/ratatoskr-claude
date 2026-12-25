@@ -600,7 +600,7 @@ async fn an_unmapped_platform_user_is_forbidden_not_unauthenticated() {
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "an unmapped user is not a device credential failure"
+        "an unmapped user is not a failure of the session or device"
     );
     assert_eq!(content_type.as_deref(), Some("application/json"));
     let envelope = envelope.expect("the refusal is an ErrorEnvelope");
@@ -630,6 +630,60 @@ async fn malformed_claims_stay_unauthenticated() {
             .as_str(),
         "claude.auth.unauthenticated"
     );
+}
+
+/// The user can send the archive in a browser session of the web client, which has no device.
+#[tokio::test]
+async fn an_archive_without_a_device_is_accepted_for_the_account_of_the_user() {
+    let fixture = ReceiptFixture::open_unseeded("receipt-no-device").await;
+
+    let (status, _, _) = post_edited(&fixture, b"x", |headers| {
+        headers.retain(|(name, _)| name != HEADER_DEVICE_ID);
+    })
+    .await;
+    let owners: Vec<Option<uuid::Uuid>> =
+        sqlx::query_scalar("select account_ref from claude_archive.exports")
+            .fetch_all(fixture.database.database.pool())
+            .await
+            .expect("the exports are readable");
+    let account = fixture.account;
+    fixture.close().await;
+
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(owners, [Some(account)], "the mapped user owns the archive");
+}
+
+#[tokio::test]
+async fn a_device_claim_that_is_not_a_uuid_stays_unauthenticated() {
+    let fixture = ReceiptFixture::open("receipt-bad-device").await;
+    let mut answers = Vec::new();
+    for device in ["", "not-a-uuid"] {
+        answers.push(
+            post_edited(&fixture, b"x", |headers| {
+                set_header(headers, HEADER_DEVICE_ID, device);
+            })
+            .await,
+        );
+    }
+    // A second value counts as much as the first one.
+    answers.push(
+        post_edited(&fixture, b"x", |headers| {
+            headers.push((HEADER_DEVICE_ID.to_owned(), "not-a-uuid".to_owned()));
+        })
+        .await,
+    );
+    fixture.close().await;
+
+    for (status, _, envelope) in answers {
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            envelope
+                .expect("the refusal is an ErrorEnvelope")
+                .code
+                .as_str(),
+            "claude.auth.unauthenticated"
+        );
+    }
 }
 
 #[tokio::test]

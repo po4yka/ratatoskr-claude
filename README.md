@@ -44,7 +44,6 @@ pub enum AcquisitionMode {
     OrganizationExport,
     ComplianceApi,
     ManualConversationCapture,
-    LegacyImport,
 }
 ```
 
@@ -55,7 +54,7 @@ For Claude Free, Pro, or Max the supported workflow is periodic and snapshot-bas
 ```text
 Claude Settings > Privacy > Export data
   -> download official archive
-  -> ratatoskr-export-agent
+  -> ratatoskr-export-agent, or an upload in the web client
   -> immutable BlobStore
   -> ratatoskr-claude importer
 ```
@@ -365,7 +364,7 @@ Every import records acquisition method, archive hash, detected schema, parser v
 4. Import conversations and revisions.
 5. Import projects, knowledge, files, Artifacts, and unknown records where present.
 6. Produce completeness reports and portable exports.
-7. Integrate the macOS export agent.
+7. Integrate the macOS export agent and the upload in the web client.
 8. Publish normalized events for Knowledge indexing.
 9. Add Enterprise organization-export and Compliance adapters.
 10. Add replay tests across multiple sanitized historical fixtures.
@@ -380,7 +379,7 @@ Implemented, and verified against synthetic fixtures only: configuration, teleme
 
 ### Platform receipt, archive facts and privacy deletion
 
-The service answers the Platform archive receipt on `POST /v1/ai-archives/receipt` and advertises it on the unauthenticated `GET /v1/capabilities`; every refusal is a JSON `ErrorEnvelope`, because Edge discards any other body. A Platform user outside the configured mapping is answered `403 claude.account.unmapped` (the device credential is not at fault), and the first receipt from a mapped user creates the archive account row itself, so an operator inserts nothing by hand. The receipt is served on its own loopback listener, which defaults to `127.0.0.1:8097`, and the operator plane on `127.0.0.1:9086`; neither serves the other's routes. The receipt listener also serves the read routes under `/v1/claude`, with which Edge shows users their conversations, projects, Artifacts and imports ([spec](docs/specs/read-routes.md)).
+The service answers the Platform archive receipt on `POST /v1/ai-archives/receipt` and advertises it on the unauthenticated `GET /v1/capabilities`; every refusal is a JSON `ErrorEnvelope`, because Edge discards any other body. A Platform user outside the configured mapping is answered `403 claude.account.unmapped` (the session or device is not at fault), and the first receipt from a mapped user creates the archive account row itself, so an operator inserts nothing by hand. The receipt is served on its own loopback listener, which defaults to `127.0.0.1:8097`, and the operator plane on `127.0.0.1:9086`; neither serves the other's routes. The receipt listener also serves the read routes under `/v1/claude`, with which Edge shows users their conversations, projects, Artifacts and imports ([spec](docs/specs/read-routes.md)).
 
 Configuration for the receipt flow is `RATATOSKR__RECEIPT__PLATFORM_ACCOUNTS`, `RATATOSKR__RECEIPT__EVENT_BUS_URL` and `RATATOSKR__RECEIPT__EVENT_BUS_NKEY_SEED_PATH`, and `RATATOSKR__RECEIPT__MAX_EVENT_BYTES` (default 8000000, accepted 65536 to 8388608) for the size of one published fact; `deploy/systemd/claude.conf.example` sets them all and is loaded by a test. A fact over the size limit is not enqueued and the import is reported as `partially_succeeded` with the warning `ai_archive.facts.too_large`; an outbox row larger than the broker accepts is marked undeliverable and skipped instead of wedging the pump. Deletion erases bytes under a per-digest lock after re-checking references, and imports take the same lock before they register a reference, so an import of identical bytes can never leave a row that points at an erased blob.
 

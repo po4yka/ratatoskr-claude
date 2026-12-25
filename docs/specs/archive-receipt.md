@@ -9,6 +9,11 @@ counted, where they land and what the caller is told. The caller is Platform, ov
   unknown tenant is refused before any byte is read or stored.
 - The Platform route takes scope and operation claims only from its loopback listener. A request with an
   `Authorization` header is refused, and nothing is stored or reported.
+- The user sends the archive with an export agent or in a browser session of the Ratatoskr web client. The Platform
+  route asks for the claims `x-ratatoskr-user-id`, `x-correlation-id`, `x-ratatoskr-operation-id`,
+  `x-ratatoskr-archive-sha256` and `x-ratatoskr-archive-byte-size`. `x-ratatoskr-device-id` can be absent, because a
+  browser session has no device. When it is there, every value must be a UUID. The service does not store it, and it
+  never decides who owns the archive. Both ways are recorded as `consumer_export`.
 - On the Platform route the configured account mapping decides who is known: a Platform user outside it is
   refused. The first receipt from a mapped user creates the archive account in the receipt transaction, with
   `external_account_id` equal to `platform-account:` followed by the account id. An existing row is never
@@ -50,7 +55,7 @@ while the receipt route is mounted. Every non-2xx answer of the receipt route is
 
 | Status | Code | Cause |
 |---|---|---|
-| 401 | `claude.auth.unauthenticated` | Missing or malformed claim, or an `Authorization` header |
+| 401 | `claude.auth.unauthenticated` | A missing claim that is not the device, a malformed claim, or an `Authorization` header |
 | 403 | `claude.account.unmapped` | The Platform user is not in the mapping |
 | 400 | `claude.request.invalid` | Wrong content type, or bytes that differ from the declared identity |
 | 413 | `claude.request.too_large` | The archive passes the limit |
@@ -58,4 +63,4 @@ while the receipt route is mounted. Every non-2xx answer of the receipt route is
 | 500 | `claude.server.internal` | The archive could not be stored or recorded |
 
 Tests: `crates/claude-archive/tests/receipt.rs`, `crates/claude-archive/tests/platform_account.rs`,
-`services/claude-archive/tests/boot.rs`.
+`services/claude-archive/tests/admin.rs`, `services/claude-archive/tests/boot.rs`.
