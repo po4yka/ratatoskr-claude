@@ -207,13 +207,77 @@ async fn insert_artifact(
     }
 }
 
+/// Whether the conversation of the Artifact holds content that the provider changed after the one
+/// this export presented.
+async fn is_past(
+    tx: &mut Transaction<'_, Postgres>,
+    export_id: Uuid,
+    artifact_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists (
+             select 1 from claude_archive.artifacts a
+             left join claude_archive.messages m on m.message_id = a.message_id
+             join claude_archive.conversations c
+               on c.conversation_id = coalesce(a.conversation_id, m.conversation_id)
+             join claude_archive.export_observations o
+               on o.subject_kind = 'conversation' and o.subject_id = c.conversation_id
+             where a.artifact_id = $1 and o.export_id = $2
+               and o.content_digest is distinct from c.content_digest)",
+    )
+    .bind(artifact_id)
+    .bind(export_id)
+    .fetch_one(&mut **tx)
+    .await
+}
+
+/// Makes room for the versions of `artifact` that are not `stored` yet before the ones that are,
+/// and returns whether there are any. The index is unique at every moment, so the stored versions
+/// first move behind all of them and then to their place.
+async fn make_room(
+    tx: &mut Transaction<'_, Postgres>,
+    artifact_id: Uuid,
+    stored: i64,
+    artifact: &ReconciledArtifact,
+) -> Result<bool, sqlx::Error> {
+    let names: Vec<&str> = artifact
+        .versions
+        .iter()
+        .map(|version| version.external_id.as_str())
+        .collect();
+    let missing: i64 = sqlx::query_scalar(
+        "select count(distinct name) from unnest($2::text[]) as name
+         where not exists (select 1 from claude_archive.artifact_versions
+                           where artifact_id = $1 and external_version_id = name)",
+    )
+    .bind(artifact_id)
+    .bind(&names)
+    .fetch_one(&mut **tx)
+    .await?;
+    if missing == 0 {
+        return Ok(false);
+    }
+    for offset in [stored + missing, -stored] {
+        sqlx::query(
+            "update claude_archive.artifact_versions set version_index = version_index + $2
+             where artifact_id = $1",
+        )
+        .bind(artifact_id)
+        .bind(offset)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(true)
+}
+
 async fn insert_versions(
     tx: &mut Transaction<'_, Postgres>,
     plan: &ReparsePlan,
     artifact_id: Uuid,
     artifact: &ReconciledArtifact,
 ) -> Result<(), ReparseError> {
-    // A version an earlier export brought keeps its place, and a new one goes after all of them.
+    // The stored versions keep their order. A new one goes after all of them, or before them when
+    // this export is older than the content the archive has.
     let mut next: i64 = sqlx::query_scalar(
         "select coalesce(max(version_index), -1) + 1 from claude_archive.artifact_versions
          where artifact_id = $1",
@@ -221,6 +285,12 @@ async fn insert_versions(
     .bind(artifact_id)
     .fetch_one(&mut **tx)
     .await?;
+    if next > 0
+        && is_past(tx, plan.export_id, artifact_id).await?
+        && make_room(tx, artifact_id, next, artifact).await?
+    {
+        next = 0;
+    }
     for version in &artifact.versions {
         let blob = match &version.availability {
             ArtifactVersionAvailability::Verified { blob_ref } => Some(blob_ref),

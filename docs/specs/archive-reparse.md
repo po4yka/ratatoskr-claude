@@ -25,6 +25,9 @@ effect first and converges when it is repeated.
 ## Apply
 
 - One transaction writes the reprocessing run and parser-stamped revisions, only where the evidence changed.
+- A conversation whose current content the provider changed later stays as it is, and the new reading is kept as
+  history ([which content is current](import-state.md#which-content-is-current)). The report still names it `changed` and
+  lists it as an event subject, because it compares what this archive showed before. No fact is sent.
 - The same raw digest, target parser and projection applied again return the first report. No revision,
   report, asset or outbox fact is duplicated.
 - When the newer parser reads identical content, the run is recorded as `unchanged` with the newer parser

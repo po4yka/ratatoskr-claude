@@ -41,6 +41,9 @@ pub struct Project {
     pub name: String,
     /// Optional project description.
     pub description: Option<String>,
+    /// The provider's time of the last change, exactly as observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
     /// Parser provenance.
     pub parser: ParserStamp,
     /// Unrecognized provider fields retained as evidence.
@@ -381,6 +384,7 @@ fn parse_project(
             external_id,
             name: required_string(object, "name", &location)?.to_owned(),
             description: optional_string(object, "description", &location)?,
+            updated_at: None,
             parser: parser.clone(),
             unknown_fields: unknown_fields(
                 object,

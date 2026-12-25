@@ -240,8 +240,10 @@ fn unreadable_times(parsed: &ParsedExport) -> u64 {
                     .map(|message| &message.created_at),
             )
     });
+    let projects = parsed.projects.iter().map(|project| &project.updated_at);
     count(
         times
+            .chain(projects)
             .filter(|time| crate::provider_time::is_unreadable(time.as_deref()))
             .count(),
     )
