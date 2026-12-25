@@ -98,6 +98,18 @@ message bodies, titles, filenames or raw provider payloads, or any part of input
   exist. The limits of memory and CPU are starting values.
 - `deploy/sysusers.d/ratatoskr-claude.conf` declares that user.
 
+## Release artifact
+
+- Every commit on `main` whose gate and arm64 smoke test passed has one artifact,
+  `ghcr.io/po4yka/ratatoskr-claude:sha-<full commit SHA>`. It holds the `linux/arm64` binary
+  `ratatoskr-claude-archive`, `SHA256SUMS` and an SPDX SBOM. The
+  [spec of the workspace](https://github.com/po4yka/ratatoskr-workspace/blob/main/docs/specs/release-artifacts.md)
+  has the rules for all repositories.
+- `Dockerfile` builds the binary on Debian 12 with glibc 2.36. Its `export` stage holds this binary and nothing else.
+- The smoke test, the job `artifact` of `ci.yml`, prepares a database with `deploy/postgres/role.sql`, starts the
+  binary on `aarch64`, waits until `/health/ready` answers `200`, compares the commit in `/version`, sends SIGTERM and
+  expects exit code 0. It has no event bus, so it shows nothing about the relay and the consumers.
+
 Tests: `crates/claude-archive/tests/config.rs`, `crates/claude-archive/tests/telemetry.rs`,
 `services/claude-archive/tests/admin.rs`, `services/claude-archive/tests/boot.rs`,
 `services/claude-archive/tests/supervision.rs`, `services/claude-archive/tests/unit_file.rs`.
