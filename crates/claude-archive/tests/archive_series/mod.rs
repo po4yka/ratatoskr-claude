@@ -38,6 +38,8 @@ pub(crate) struct Setup {
     pub(crate) root: std::path::PathBuf,
     pub(crate) account: Uuid,
     pub(crate) users: PlatformUsers,
+    /// The event limit of the imports and the deletions.
+    pub(crate) max_event_bytes: usize,
 }
 
 impl Setup {
@@ -54,6 +56,7 @@ impl Setup {
             root,
             account,
             users: PlatformUsers::new(&[(Uuid::now_v7(), account)]),
+            max_event_bytes: 8_000_000,
         }
     }
 
@@ -61,7 +64,8 @@ impl Setup {
     pub(crate) async fn import(&self, archive: &[u8]) -> String {
         let operation = Uuid::now_v7();
         receive_for(&self.db, &self.store, self.account, archive, operation).await;
-        let worker = worker(&self.db, &self.store, self.users.clone());
+        let worker = worker(&self.db, &self.store, self.users.clone())
+            .with_max_event_bytes(self.max_event_bytes);
         while worker.process_pending_once().await.expect("the pass runs") > 0 {}
         sqlx::query_scalar(
             "select envelope #>> '{payload,status}' from claude_archive.outbox_events
@@ -183,6 +187,7 @@ impl Setup {
             })
             .collect();
         PrivacyDeletionExecutor::new(self.db.database.pool().clone())
+            .with_max_event_bytes(self.max_event_bytes)
             .finalize_with_blob_store(request, &self.store, &resolved, None)
             .await
     }

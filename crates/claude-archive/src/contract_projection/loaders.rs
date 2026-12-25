@@ -1,8 +1,8 @@
 //! Loaders that read the persisted import rows back as contract records, and the decision
 //! whether each record is a new fact, a changed fact or nothing.
 
-use ratatoskr_ai_archive_contracts::{AiToolCall, AiToolName, AiToolOutcome, AiToolResult};
-
+use super::attachments;
+use super::messages::load_messages;
 use super::*;
 
 pub(super) const CONVERSATION_ADDED: &str = "ai_archive.conversation.added.v1";
@@ -12,18 +12,7 @@ pub(super) const PROJECT_UPDATED: &str = "ai_archive.project.updated.v1";
 pub(super) const ARTIFACT_ADDED: &str = "ai_archive.artifact.added.v1";
 pub(super) const ARTIFACT_UPDATED: &str = "ai_archive.artifact.updated.v1";
 pub(super) const ARCHIVE_IMPORTED: &str = "ai_archive.archive.imported.v1";
-const ROLE_WARNING_CODE: &str = "ai_archive.message_role_unrepresentable";
 
-type MessageRow = (
-    Uuid,
-    Option<String>,
-    Option<Uuid>,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
 type ConversationRow = (
     Uuid,
     String,
@@ -319,7 +308,8 @@ pub(super) async fn observed_conversations(
 /// How large a conversation is before it is loaded.
 pub(super) struct ConversationSize {
     pub(super) messages: u32,
-    /// The bytes that its fact carries for certain. JSON escapes only add to them.
+    /// The bytes that its fact carries for certain, so without the text of attachments, which can
+    /// be left out. JSON escapes only add to them.
     pub(super) bytes: usize,
 }
 
@@ -352,6 +342,7 @@ pub(super) async fn load_conversations(
     provider: &AiProvider,
     omitted: &mut Omitted,
     only: Option<&[Uuid]>,
+    max_event_bytes: usize,
 ) -> Result<Vec<AiConversation>, ReparseError> {
     let rows: Vec<ConversationRow> = sqlx::query_as(concat!(
         "select c.conversation_id, c.external_conversation_id, c.title, c.project_id,
@@ -382,13 +373,16 @@ pub(super) async fn load_conversations(
             omitted.conversations += 1;
             continue;
         };
-        let Some(messages) = load_messages(transaction, conversation_id).await? else {
+        let Some(messages) = load_messages(transaction, conversation_id, max_event_bytes).await?
+        else {
             omitted.conversations += 1;
             continue;
         };
-        let content_digest = AiConversation::compute_content_digest(&messages.messages)
-            .map_err(|_| ArchiveEventError::Identifier)?;
-        conversations.push(AiConversation {
+        let digest_of = |messages: &[AiMessage]| {
+            AiConversation::compute_content_digest(messages)
+                .map_err(|_| ArchiveEventError::Identifier)
+        };
+        let mut conversation = AiConversation {
             ai_conversation_id: AiConversationId(conversation_id),
             provider: provider.clone(),
             external_conversation_id: EntityLocalId::parse(&external).ok(),
@@ -399,207 +393,20 @@ pub(super) async fn load_conversations(
                 .and_then(|value| AiTitle::parse(value).ok()),
             provider_created_at: instant(created),
             provider_updated_at: instant(updated),
-            messages: messages.messages,
-            content_digest,
+            content_digest: digest_of(&messages.items)?,
+            messages: messages.items,
             parser_name: stamp.0,
             parser_version: stamp.1,
             warnings: messages.warnings,
             extensions: Extensions::new(),
-        });
+        };
+        if attachments::insert(&mut conversation, messages.attachments, max_event_bytes)? {
+            omitted.attachments += 1;
+        }
+        conversation.content_digest = digest_of(&conversation.messages)?;
+        conversations.push(conversation);
     }
     Ok(conversations)
-}
-
-struct Messages {
-    messages: Vec<AiMessage>,
-    warnings: Vec<WarningEnvelope>,
-}
-
-/// The message rows of one conversation in presentation order.
-const MESSAGE_ROWS: &str = concat!(
-    "select message_id, external_message_id, parent_message_id, role, model,
-            to_char(provider_created_at at time zone 'UTC', ",
-    timestamp_text!(),
-    "),
-            parser_name, parser_version
-     from claude_archive.messages where conversation_id = $1
-     order by source_ordinal nulls last, first_seen_at, message_id"
-);
-
-/// The messages of one conversation in presentation order, or `None` when a row has no stamp.
-///
-/// A message whose provider role is `internal` or unknown has no contract author role: it is left
-/// out, the conversation records one warning, and its children are re-parented to the nearest
-/// represented ancestor.
-async fn load_messages(
-    transaction: &mut Transaction<'_, Postgres>,
-    conversation_id: Uuid,
-) -> Result<Option<Messages>, ReparseError> {
-    let rows: Vec<MessageRow> = sqlx::query_as(MESSAGE_ROWS)
-        .bind(conversation_id)
-        .fetch_all(&mut **transaction)
-        .await?;
-    let message_ids: Vec<Uuid> = rows.iter().map(|row| row.0).collect();
-    let part_rows: Vec<(Uuid, String, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
-        "select message_id, part_kind, body,
-                case when payload is null or part_kind = 'unknown' then payload
-                     when part_kind in ('tool_call', 'tool_result') then jsonb_build_object(
-                         'id', coalesce(payload -> 'tool_use_id', payload -> 'id'),
-                         'name', payload -> 'name', 'is_error', payload -> 'is_error')
-                     else jsonb_build_object('byte_size', octet_length(payload::text)) end
-         from claude_archive.content_parts
-         where message_id = any($1) order by message_id, part_index",
-    )
-    .bind(&message_ids)
-    .fetch_all(&mut **transaction)
-    .await?;
-    let mut parts: HashMap<Uuid, Vec<AiContentPart>> = HashMap::new();
-    for (message_id, kind, body, payload) in part_rows {
-        parts
-            .entry(message_id)
-            .or_default()
-            .push(content_part(&kind, body.as_deref(), payload));
-    }
-    let parents: HashMap<Uuid, Option<Uuid>> = rows.iter().map(|row| (row.0, row.2)).collect();
-    let represented: HashSet<Uuid> = rows
-        .iter()
-        .filter(|row| author_role(&row.3).is_some())
-        .map(|row| row.0)
-        .collect();
-    let externals: HashMap<Uuid, EntityLocalId> = rows
-        .iter()
-        .filter_map(|row| {
-            let id = row
-                .1
-                .as_deref()
-                .and_then(|value| EntityLocalId::parse(value).ok());
-            id.map(|id| (row.0, id))
-        })
-        .collect();
-    let mut messages = Vec::new();
-    let mut left_out = false;
-    for (message_id, _, parent, role, model, created, name, version) in &rows {
-        let Some(author_role) = author_role(role) else {
-            left_out = true;
-            continue;
-        };
-        let Some((parser_name, parser_version)) = stamp(name.clone(), version.clone())? else {
-            tracing::warn!(
-                class = "message_unstamped",
-                "a message row has no parser stamp"
-            );
-            return Ok(None);
-        };
-        let Some(external) = externals.get(message_id) else {
-            tracing::warn!(
-                class = "message_unidentified",
-                "a message row has no usable provider id"
-            );
-            return Ok(None);
-        };
-        let mut ancestor = *parent;
-        let mut hops = 0_usize;
-        while let Some(candidate) = ancestor {
-            if represented.contains(&candidate) || hops > rows.len() {
-                break;
-            }
-            ancestor = parents.get(&candidate).copied().flatten();
-            hops += 1;
-        }
-        messages.push(AiMessage {
-            external_message_id: external.clone(),
-            author_role,
-            parent_message_id: ancestor
-                .filter(|candidate| represented.contains(candidate))
-                .and_then(|candidate| externals.get(&candidate).cloned()),
-            parts: parts.remove(message_id).unwrap_or_default(),
-            model: model
-                .as_deref()
-                .and_then(|value| AiModelName::parse(value).ok()),
-            provider_created_at: instant(created.clone()),
-            parser_name,
-            parser_version,
-            extensions: Extensions::new(),
-        });
-    }
-    let warnings = if left_out {
-        warning(
-            ROLE_WARNING_CODE,
-            "A message with an author role the contract cannot represent was left out.",
-        )
-        .into_iter()
-        .collect()
-    } else {
-        Vec::new()
-    };
-    Ok(Some(Messages { messages, warnings }))
-}
-
-fn author_role(role: &str) -> Option<AiAuthorRole> {
-    match role {
-        "user" => Some(AiAuthorRole::User),
-        "assistant" => Some(AiAuthorRole::Assistant),
-        "system" => Some(AiAuthorRole::System),
-        "tool" => Some(AiAuthorRole::Tool),
-        _ => None,
-    }
-}
-
-/// One persisted part as a contract part. A part the contract grammar cannot hold travels
-/// verbatim as an unknown part instead of being dropped or rewritten.
-///
-/// A block that is not prose is named without its content: a tool result or a pasted file can be
-/// larger than a fact may be, and the archive keeps it.
-fn content_part(
-    kind: &str,
-    body: Option<&str>,
-    payload: Option<serde_json::Value>,
-) -> AiContentPart {
-    let Some(payload) = payload else {
-        return prose_part(kind, body.unwrap_or_default());
-    };
-    if kind == "unknown" {
-        return AiContentPart::Unknown(payload);
-    }
-    let field = |name: &str| payload.get(name).and_then(serde_json::Value::as_str);
-    let tool_call_id = field("id").and_then(|id| EntityLocalId::parse(id).ok());
-    let tool_name = field("name").and_then(|name| AiToolName::parse(name).ok());
-    match (kind, tool_name) {
-        ("tool_call", Some(tool_name)) => AiContentPart::ToolCall {
-            tool_call: AiToolCall {
-                tool_call_id,
-                tool_name,
-            },
-        },
-        ("tool_result", _) => AiContentPart::ToolResult {
-            tool_result: AiToolResult {
-                tool_call_id,
-                outcome: if payload.get("is_error") == Some(&serde_json::Value::Bool(true)) {
-                    AiToolOutcome::Failed
-                } else {
-                    AiToolOutcome::Succeeded
-                },
-                output_text: None,
-            },
-        },
-        _ => AiContentPart::Unknown(serde_json::json!({
-            "part_kind": "withheld_part",
-            "source_kind": kind,
-            "byte_size": payload.get("byte_size"),
-        })),
-    }
-}
-
-fn prose_part(kind: &str, text: &str) -> AiContentPart {
-    match (kind, AiText::parse(text)) {
-        ("text", Ok(text)) => AiContentPart::Text { text },
-        ("markdown", Ok(markdown)) => AiContentPart::Markdown { markdown },
-        _ => AiContentPart::Unknown(serde_json::json!({
-            "part_kind": "unrepresentable_part",
-            "source_kind": kind,
-            "text": text,
-        })),
-    }
 }
 
 pub(super) async fn conversation_fact(

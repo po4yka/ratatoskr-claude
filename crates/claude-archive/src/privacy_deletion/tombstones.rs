@@ -284,7 +284,7 @@ pub(super) async fn reannounce_survivors(
     request_id: Uuid,
     archives: &[Uuid],
     tombstoned_at: WireTimestamp,
-    erasure: &ErasureRequest,
+    (erasure, max_event_bytes): (&ErasureRequest, usize),
 ) -> Result<usize, PrivacyDeletionExecutionError> {
     if archives.is_empty() {
         return Ok(0);
@@ -313,6 +313,7 @@ pub(super) async fn reannounce_survivors(
         archives,
         tombstoned_at,
         erasure,
+        max_event_bytes,
     };
     Ok(reannounce(transaction, &deletion, &survivors).await?)
 }

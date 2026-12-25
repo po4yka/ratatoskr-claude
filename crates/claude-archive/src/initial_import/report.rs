@@ -25,6 +25,12 @@ const FACTS_TOO_LARGE_WARNING_CODE: &str = "ai_archive.facts.too_large";
 const FACTS_TOO_LARGE_WARNING_MESSAGE: &str =
     "Some conversations are too large to add to the library.";
 
+/// The warning code of an import that announced conversations without some text of attachments.
+const ATTACHMENTS_TOO_LARGE_WARNING_CODE: &str = "ai_archive.attachments.too_large";
+/// The user-facing text of [`ATTACHMENTS_TOO_LARGE_WARNING_CODE`].
+const ATTACHMENTS_TOO_LARGE_WARNING_MESSAGE: &str =
+    "Some attachments are too large to add to the library in full.";
+
 pub(super) async fn mark_permanent_failure(
     pool: &PgPool,
     run_id: Uuid,
@@ -125,6 +131,8 @@ pub(super) struct ImportSummary {
     warnings: u32,
     /// Facts the import did not enqueue because they exceed the event limit.
     too_large: bool,
+    /// Whether a conversation was announced without some text of its attachments.
+    attachments_too_large: bool,
 }
 
 impl ImportSummary {
@@ -137,6 +145,7 @@ impl ImportSummary {
                 .gaps
                 .saturating_add(u32::try_from(omitted.gaps().len()).unwrap_or(u32::MAX)),
             too_large: omitted.too_large > 0,
+            attachments_too_large: omitted.attachments > 0,
             ..self
         }
     }
@@ -158,6 +167,7 @@ pub(super) fn summary_from(report: &crate::ArchiveCompletenessReport) -> ImportS
         .unwrap_or(u32::MAX),
         warnings: u32::try_from(report.warnings.len()).unwrap_or(u32::MAX),
         too_large: false,
+        attachments_too_large: false,
     }
 }
 
@@ -297,6 +307,7 @@ pub(super) async fn load_summary(
             .and_then(serde_json::Value::as_array)
             .map_or(0, |values| u32::try_from(values.len()).unwrap_or(u32::MAX)),
         too_large: false,
+        attachments_too_large: false,
     })
 }
 
@@ -394,16 +405,25 @@ fn import_warnings(status: OperationStatus, summary: ImportSummary) -> Vec<Warni
         warnings.push(incomplete_import_warning());
     }
     if summary.too_large {
-        warnings.extend(facts_too_large_warning());
+        warnings.extend(content_warning(
+            FACTS_TOO_LARGE_WARNING_CODE,
+            FACTS_TOO_LARGE_WARNING_MESSAGE,
+        ));
+    }
+    if summary.attachments_too_large {
+        warnings.extend(content_warning(
+            ATTACHMENTS_TOO_LARGE_WARNING_CODE,
+            ATTACHMENTS_TOO_LARGE_WARNING_MESSAGE,
+        ));
     }
     warnings
 }
 
-/// The warning for facts that exceed the event limit (XR-021 CONTRACTS.md R2-04 rule 4).
-fn facts_too_large_warning() -> Option<WarningEnvelope> {
+/// The warning for content that exceeds the event limit (XR-021 CONTRACTS.md R2-04 rule 4).
+fn content_warning(code: &str, message: &str) -> Option<WarningEnvelope> {
     Some(WarningEnvelope {
-        code: ErrorCode::parse(FACTS_TOO_LARGE_WARNING_CODE).ok()?,
-        message: SafeMessage::parse(FACTS_TOO_LARGE_WARNING_MESSAGE).ok()?,
+        code: ErrorCode::parse(code).ok()?,
+        message: SafeMessage::parse(message).ok()?,
         field_path: None,
         extensions: Extensions::new(),
     })
@@ -442,6 +462,7 @@ mod tests {
             gaps: 1,
             warnings: 0,
             too_large: false,
+            attachments_too_large: false,
         }
     }
 

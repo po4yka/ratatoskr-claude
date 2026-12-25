@@ -224,6 +224,7 @@ impl OperatorContext {
             };
         };
         match PrivacyDeletionExecutor::new(self.database.pool().clone())
+            .with_max_event_bytes(self.max_event_bytes)
             .finalize_with_blob_store(command.request_id, &self.blobs, &resolved, None)
             .await
         {
