@@ -4,6 +4,7 @@
 //! first line of its part names it. A conversation is never lost to an attachment: what a part or
 //! the fact cannot hold is left out and named by a `withheld_part`.
 
+use super::messages::representable;
 use super::*;
 
 /// The most characters of a file name that the first line of an attachment repeats.
@@ -104,13 +105,8 @@ fn text_parts(attachment: AttachmentText) -> Option<(Vec<AiContentPart>, bool)> 
     };
     let end = text.floor_char_boundary(AiText::MAX_LEN.saturating_sub(held.len()));
     let start = text.get(..end)?;
-    // The contract takes no control character except line breaks and tabs. A page break of a PDF
-    // is one.
-    held.extend(start.chars().map(|character| match character {
-        '\n' | '\r' | '\t' => character,
-        other if other.is_ascii_control() => ' ',
-        other => other,
-    }));
+    // The page break of a PDF is a control character.
+    held.push_str(&representable(start));
     let mut parts = vec![AiContentPart::Text {
         text: AiText::parse(&held).ok()?,
     }];

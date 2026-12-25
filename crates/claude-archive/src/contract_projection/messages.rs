@@ -205,9 +205,12 @@ async fn load_parts(
             let text = AttachmentText { bytes, name, text };
             entry.texts.push((entry.parts.len(), text));
         }
-        entry
-            .parts
-            .push(content_part(&kind, body.as_deref(), payload));
+        match payload {
+            Some(payload) => entry.parts.push(content_part(&kind, payload)),
+            None => entry
+                .parts
+                .extend(prose_parts(&kind, body.as_deref().unwrap_or_default())),
+        }
     }
     Ok(parts)
 }
@@ -222,19 +225,12 @@ fn author_role(role: &str) -> Option<AiAuthorRole> {
     }
 }
 
-/// One persisted part as a contract part. A part the contract grammar cannot hold travels
+/// One persisted block that is not prose as a contract part. A part the contract grammar cannot hold travels
 /// verbatim as an unknown part instead of being dropped or rewritten.
 ///
-/// A block that is not prose is named without its content. The text of an attachment comes after, see
+/// The block is named without its content. The text of an attachment comes after, see
 /// [`attachments::insert`].
-fn content_part(
-    kind: &str,
-    body: Option<&str>,
-    payload: Option<serde_json::Value>,
-) -> AiContentPart {
-    let Some(payload) = payload else {
-        return prose_part(kind, body.unwrap_or_default());
-    };
+fn content_part(kind: &str, payload: serde_json::Value) -> AiContentPart {
     if kind == "unknown" {
         return AiContentPart::Unknown(payload);
     }
@@ -265,6 +261,43 @@ fn content_part(
             "byte_size": payload.get("byte_size"),
         })),
     }
+}
+
+/// The whole prose of one block, as many parts as it needs. The archive keeps the text as it came.
+fn prose_parts(kind: &str, text: &str) -> Vec<AiContentPart> {
+    let text = representable(text);
+    let mut rest = text.as_str();
+    let mut parts = Vec::new();
+    while let Some((part, after)) = split_long(rest) {
+        parts.push(prose_part(kind, part));
+        rest = after;
+    }
+    parts.push(prose_part(kind, rest));
+    parts
+}
+
+/// The next part of a text that one part cannot hold, and what comes after it.
+///
+/// The cut is after the last white space that fits, because a reader puts a line break between two
+/// parts and that would split a word. A text without white space is cut at a character.
+fn split_long(text: &str) -> Option<(&str, &str)> {
+    if text.len() <= AiText::MAX_LEN {
+        return None;
+    }
+    let (head, _) = text.split_at_checked(text.floor_char_boundary(AiText::MAX_LEN))?;
+    text.split_at_checked(match head.trim_end_matches(|c: char| !c.is_whitespace()) {
+        "" => head.len(),
+        words => words.len(),
+    })
+}
+
+/// `text` with a space for each control character that the contract refuses. It takes line breaks
+/// and tabs.
+pub(super) fn representable(text: &str) -> String {
+    text.replace(
+        |c: char| c.is_ascii_control() && !matches!(c, '\n' | '\r' | '\t'),
+        " ",
+    )
 }
 
 fn prose_part(kind: &str, text: &str) -> AiContentPart {
