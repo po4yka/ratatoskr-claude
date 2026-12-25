@@ -1,5 +1,5 @@
-//! A permanently failed import is reported for every operation bound to it, including a later
-//! upload of the same bytes, and is logged with a class (XR-021 CONTRACTS.md R3-04 rule 2 and
+//! A permanently failed import is reported for every operation bound to it, a later upload of the
+//! same bytes is tried and reported on its own, and a failure is logged with a class (XR-021 CONTRACTS.md R3-04 rule 2 and
 //! R3-07 rule 2).
 //!
 //! A separate file from `receipt.rs`, which sits at the 850 line cap.
@@ -113,7 +113,7 @@ async fn reports(pool: &sqlx::PgPool, operation_id: Uuid) -> Vec<(String, String
 }
 
 #[tokio::test]
-async fn a_second_upload_of_bytes_that_failed_permanently_is_reported_failed() {
+async fn a_second_upload_of_bytes_that_cannot_be_read_fails_once_more() {
     let db = TestDatabase::create()
         .await
         .expect("a disposable database applies the definition");
@@ -129,6 +129,7 @@ async fn a_second_upload_of_bytes_that_failed_permanently_is_reported_failed() {
     let outcome = upload(&db.database, &store, &claim, second).await;
     let second_pass = worker.process_pending_once().await;
     let third_pass = worker.process_pending_once().await;
+    let fourth_pass = worker.process_pending_once().await;
     let first_reports = reports(db.database.pool(), first).await;
     let second_reports = reports(db.database.pool(), second).await;
     remove(&root);
@@ -144,11 +145,15 @@ async fn a_second_upload_of_bytes_that_failed_permanently_is_reported_failed() {
     );
     assert!(
         matches!(second_pass, Ok(1)),
-        "the duplicate's operation is picked up although its run already failed: {second_pass:?}"
+        "the second operation gets a run of its own: {second_pass:?}"
     );
     assert!(
-        matches!(third_pass, Ok(0)),
-        "nothing is left to report on a further pass: {third_pass:?}"
+        matches!(third_pass, Ok(1)),
+        "the new import fails as well: {third_pass:?}"
+    );
+    assert!(
+        matches!(fourth_pass, Ok(0)),
+        "a failed import is not repeated without a new upload: {fourth_pass:?}"
     );
     let failed = vec![(
         "failed".to_owned(),

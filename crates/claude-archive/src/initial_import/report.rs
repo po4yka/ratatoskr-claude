@@ -45,20 +45,9 @@ pub(super) async fn mark_permanent_failure(
     Ok(())
 }
 
-/// Reports the operations bound to a run that failed earlier and were not reported yet.
-pub(super) async fn report_failed_operations(
-    pool: &PgPool,
-    run_id: Uuid,
-) -> Result<(), ReparseError> {
-    let mut tx = pool.begin().await?;
-    report_failed_operations_in(&mut tx, run_id).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 /// Enqueues the `failed` operation report of every operation bound to a failed run that has not
 /// been reported yet, and marks each operation reported.
-async fn report_failed_operations_in(
+pub(super) async fn report_failed_operations_in(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     run_id: Uuid,
 ) -> Result<(), ReparseError> {

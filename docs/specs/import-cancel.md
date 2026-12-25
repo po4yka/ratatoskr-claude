@@ -30,7 +30,8 @@ with a [privacy deletion](privacy-deletion.md).
   took 11 seconds in a release build.
 - While the raw archive is checked and hashed the import counts as waiting.
 - When the process ends between the rollback and the erasure, the stored bytes stay without a row that names them.
-- The same archive can be sent again. It gets a new run, because a cancelled run has no way out.
+- The same archive can be [sent again](import-state.md#an-archive-that-is-sent-again). An operation that waits for that
+  new import can be cancelled like any other.
 
 ## The request
 

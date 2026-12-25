@@ -8,6 +8,7 @@ import stays finished. Operators see the state in `claude_archive.import_runs`.
 `received` → `stored` → `inspecting` → `schema_detected` → `extracting` → `staging` → `validating` →
 `reconciling` → `publishing` → `completed`. From every non-terminal state a run may also end as `partial`,
 `failed`, `quarantined` or [`cancelled`](import-cancel.md). Those four and `completed` are terminal and have no way out.
+Nothing ends a run as `quarantined` today.
 
 ## Guarded transitions
 
@@ -38,5 +39,23 @@ import stays finished. Operators see the state in `claude_archive.import_runs`.
 - A permanent failure is logged at WARN with the run id and a closed class: `archive_invalid`,
   `parse_failed`, `reparse_conflict`, `encode_failed`, `artifact_conflict`, `blob_invalid` or `import_failed`.
 
-Tests: `crates/claude-archive/tests/import_state.rs`, `crates/claude-archive/tests/import_failure.rs`,
+## An archive that is sent again
+
+| State of the import that the archive has | A new operation |
+|---|---|
+| Waiting or running | Waits for that import |
+| `completed` or `partial` | Gets the result of that import. Nothing is imported again |
+| `failed`, `quarantined` or `cancelled` | Gets a new run |
+
+- The new run is a complete import: it uses the parser that the registry selects then, and its first attempt starts at
+  once. The ended run and the reports of its operations stay as they are.
+- Operations that wait for the same archive share one new run. An operation that is delivered twice counts once, and one
+  that already has its result causes nothing.
+- As with every import, the content of the archive that is imported last is the current content of a project or
+  conversation, also when another archive arrived in between. Records that only the other archive has stay.
+- While an unfinished [privacy deletion](privacy-deletion.md) removes the archive, there is no new run and the operation
+  is reported `failed`.
+- A receipt without a Platform operation starts no new run.
+
+Tests: `crates/claude-archive/tests/import_state.rs`, `crates/claude-archive/tests/import_again.rs`, `crates/claude-archive/tests/import_failure.rs`,
 `crates/claude-archive/tests/claude_export_import.rs`, `services/claude-archive/tests/boot.rs`.

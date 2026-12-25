@@ -226,10 +226,9 @@ async fn stop(
         match state.as_deref() {
             // The import runs. It looks for the request before each record and before its end.
             None => return Ok(CancelOutcome::Recorded),
-            Some("completed" | "partial" | "failed" | "quarantined") => {
-                return Ok(CancelOutcome::Finished);
-            }
-            Some("cancelled") => {}
+            Some("completed" | "partial") => return Ok(CancelOutcome::Finished),
+            // The operation was not reported with the run, so it came later and waits for a new one.
+            Some("failed" | "quarantined" | "cancelled") => {}
             Some(_) => {
                 sqlx::query(
                     "update claude_archive.import_runs
@@ -243,42 +242,4 @@ async fn stop(
     }
     report_cancelled(tx, operation_id).await?;
     Ok(CancelOutcome::Cancelled)
-}
-
-/// Gives the operations that arrived after a cancel an import of their own.
-///
-/// The receipt binds an archive that is already here to its run. When that run was cancelled, the
-/// operation waits for nothing, so it moves to a new run.
-pub(crate) async fn restart_cancelled(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let waiting: Option<(Uuid, Uuid)> = sqlx::query_as(
-        "select o.import_run_id, o.export_id from claude_archive.platform_operation_imports o
-         join claude_archive.import_runs r on r.run_id = o.import_run_id
-         where o.reported_at is null and r.state = 'cancelled'
-         order by o.created_at, o.operation_id limit 1 for update of o",
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((cancelled, export_id)) = waiting else {
-        return Ok(false);
-    };
-    let run_id = Uuid::now_v7();
-    sqlx::query(
-        "insert into claude_archive.import_runs (run_id, export_id, state)
-         values ($1, $2, 'received')",
-    )
-    .bind(run_id)
-    .bind(export_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "update claude_archive.platform_operation_imports set import_run_id = $2
-         where import_run_id = $1 and reported_at is null",
-    )
-    .bind(cancelled)
-    .bind(run_id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(true)
 }
