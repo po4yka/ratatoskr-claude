@@ -18,6 +18,7 @@ mod claude_export;
 pub mod completeness;
 pub mod config;
 mod contract_projection;
+mod conversation_messages;
 pub mod database;
 pub mod deletion_ack;
 mod entity_versions;

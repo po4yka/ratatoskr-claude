@@ -39,8 +39,10 @@ and cursors a steady spelling, and it fails when an example differs.
 
 - A list is `{"items": [...], "next_cursor": "..."}`. `next_cursor` is `null` on the last page. `limit` is 1 to 100,
   default 25. `cursor` is opaque and belongs to the list that returned it.
-- A cursor names the place and the identity of the last row. Both never change, so a full walk visits each row once,
-  also while an import writes. A row that arrives during the walk appears only if its place is still ahead.
+- A cursor names the place and the identity of the last row. An import changes neither, so a full walk visits each row
+  once, also while an import writes. A row that arrives during the walk appears only if its place is still ahead. There
+  are two exceptions: an older archive that brings missing versions of an Artifact moves the stored versions, and a
+  privacy deletion can move the messages and versions that it keeps. The client then starts the walk again.
 - A conversation has its place by `created_at` as its first import read it, and by the time of that import when the
   export gives none. A later export can correct `created_at`; the place stays.
 - A page costs at most three queries, whatever its size. Each starts from an index on its owner and its order.

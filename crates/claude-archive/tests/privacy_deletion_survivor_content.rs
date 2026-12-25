@@ -313,7 +313,7 @@ async fn a_cumulative_series_records_each_exports_own_version() {
     let stray_digests = series
         .count(
             "select count(*) from claude_archive.export_observations
-             where subject_kind not in ('project', 'conversation')
+             where subject_kind not in ('project', 'conversation', 'artifact')
                and content_digest is not null",
         )
         .await;
@@ -368,7 +368,7 @@ async fn a_cumulative_series_records_each_exports_own_version() {
     );
     assert_eq!(
         stray_digests, 0,
-        "only projects and conversations carry a version"
+        "only projects, conversations and Artifacts carry a version"
     );
     assert_eq!(
         presented_messages,
@@ -645,10 +645,10 @@ async fn deleting_two_exports_in_turn_restores_the_oldest_content() {
 }
 
 #[tokio::test]
-async fn a_part_only_the_deleted_export_appended_is_removed_even_when_the_row_is_current() {
+async fn a_part_the_newest_export_does_not_have_is_gone_before_the_deletion() {
     // The newest export is not cumulative: it retitles the conversation and does not carry the
-    // part the second export appended. The row digest is the newest export's, which stays, and the
-    // part history still holds text only the deleted export wrote.
+    // part the second export appended. Its content is the current one, so the import already
+    // removed that part, and only the snapshot of the second export still holds it.
     let mut third = export(1);
     third["conversations"][0]["title"] = serde_json::json!(format!("Planting calendar {THIRD}"));
     let series = import_series("survivor-non-cumulative", [export(1), export(2), third]).await;
@@ -665,19 +665,17 @@ async fn a_part_only_the_deleted_export_appended_is_removed_even_when_the_row_is
 
     assert_eq!(
         before.parts,
-        parts_through(2),
-        "the part history keeps what the second export appended"
+        parts_through(1),
+        "the message holds the parts of the current content"
     );
     assert!(
-        follow_up.contains(&"ai_archive.conversation.updated.v1".to_owned()),
-        "the retained export's fact carried the deleted part, so this service announces the \
-         conversation again from the rebuilt rows (whether Knowledge replaces its own copy is its \
-         rule, XR-021 CONTRACTS.md R5-08, tested there and not asserted here): {follow_up:?}"
+        !follow_up.contains(&"ai_archive.conversation.updated.v1".to_owned()),
+        "the fact of the retained export already says what the row says: {follow_up:?}"
     );
     assert_eq!(
         after.parts,
         parts_through(1),
-        "the deleted export's part is gone though the row's own digest is a retained export's"
+        "the deletion changes nothing of the current content"
     );
     assert_eq!(
         after.title,

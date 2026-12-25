@@ -9,6 +9,7 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::artifact::{ArtifactVersionAvailability, ReconciledArtifact};
+use crate::entity_versions::{self, ArtifactVersions};
 use crate::initial_import::PreparedInitialImport;
 use crate::reparse::{ReparseError, ReparsePlan, decode_hex};
 use crate::{BlobRef, BlobStore, KnowledgeFileAvailability};
@@ -83,9 +84,34 @@ pub(crate) async fn persist_artifacts(
 ) -> Result<(), ReparseError> {
     for artifact in artifacts {
         let owner = owner_of(tx, plan.tenant_id, artifact).await?;
-        let artifact_id = insert_artifact(tx, plan.tenant_id, artifact, owner).await?;
-        observe(tx, plan.export_id, "artifact", artifact_id).await?;
-        insert_versions(tx, plan, artifact_id, artifact).await?;
+        let shown = ArtifactVersions {
+            title: artifact.title.clone(),
+            artifact_type: Some(artifact.artifact_type.clone()),
+            language: artifact.language.clone(),
+            versions: artifact
+                .versions
+                .iter()
+                .map(|version| version.external_id.clone())
+                .collect(),
+            parser_name: artifact.parser.parser_identifier.clone(),
+            parser_version: artifact.parser.parser_version.clone(),
+        };
+        let digest = shown.digest();
+        let artifact_id = insert_artifact(tx, plan.tenant_id, artifact, owner, &digest).await?;
+        let past = is_past(tx, plan.export_id, artifact_id).await?;
+        if !past {
+            write_names(tx, artifact_id, &shown).await?;
+        }
+        entity_versions::present(
+            tx,
+            plan.export_id,
+            entity_versions::ARTIFACT,
+            artifact_id,
+            &digest,
+            serde_json::to_string(&shown)?,
+        )
+        .await?;
+        insert_versions(tx, plan, (artifact_id, past), artifact).await?;
     }
     Ok(())
 }
@@ -152,6 +178,7 @@ async fn insert_artifact(
     account_id: Uuid,
     artifact: &ReconciledArtifact,
     owner: Owner,
+    digest: &str,
 ) -> Result<Uuid, sqlx::Error> {
     let backed_up = artifact.versions.iter().any(|version| {
         matches!(
@@ -163,8 +190,8 @@ async fn insert_artifact(
         "insert into claude_archive.artifacts
          (artifact_id, account_id, conversation_id, message_id, project_id, external_artifact_id,
           artifact_type, language, title, upstream_state, local_backup_status,
-          parser_name, parser_version)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'present', $10, $11, $12)
+          parser_name, parser_version, content_digest)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'present', $10, $11, $12, $13)
          on conflict do nothing returning artifact_id",
     )
     .bind(Uuid::now_v7())
@@ -183,6 +210,7 @@ async fn insert_artifact(
     })
     .bind(&artifact.parser.parser_identifier)
     .bind(&artifact.parser.parser_version)
+    .bind(digest)
     .fetch_optional(&mut **tx)
     .await?;
     match inserted {
@@ -205,6 +233,36 @@ async fn insert_artifact(
             .await
         }
     }
+}
+
+/// Writes the names of the current content into the row. The parser stamp changes with them only,
+/// so equal names leave the published fact as it is.
+pub(crate) async fn write_names(
+    tx: &mut Transaction<'_, Postgres>,
+    artifact_id: Uuid,
+    shown: &ArtifactVersions,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update claude_archive.artifacts set
+             parser_name = case when (title, artifact_type, language) is distinct from ($2, $3, $4)
+                                then $5 else parser_name end,
+             parser_version = case when (title, artifact_type, language)
+                                        is distinct from ($2, $3, $4)
+                                   then $6 else parser_version end,
+             title = $2, artifact_type = $3, language = $4, content_digest = $7,
+             last_seen_at = now()
+         where artifact_id = $1",
+    )
+    .bind(artifact_id)
+    .bind(&shown.title)
+    .bind(&shown.artifact_type)
+    .bind(&shown.language)
+    .bind(&shown.parser_name)
+    .bind(&shown.parser_version)
+    .bind(shown.digest())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Whether the conversation of the Artifact holds content that the provider changed after the one
@@ -273,7 +331,7 @@ async fn make_room(
 async fn insert_versions(
     tx: &mut Transaction<'_, Postgres>,
     plan: &ReparsePlan,
-    artifact_id: Uuid,
+    (artifact_id, past): (Uuid, bool),
     artifact: &ReconciledArtifact,
 ) -> Result<(), ReparseError> {
     // The stored versions keep their order. A new one goes after all of them, or before them when
@@ -285,10 +343,7 @@ async fn insert_versions(
     .bind(artifact_id)
     .fetch_one(&mut **tx)
     .await?;
-    if next > 0
-        && is_past(tx, plan.export_id, artifact_id).await?
-        && make_room(tx, artifact_id, next, artifact).await?
-    {
+    if next > 0 && past && make_room(tx, artifact_id, next, artifact).await? {
         next = 0;
     }
     for version in &artifact.versions {

@@ -276,12 +276,20 @@ async fn the_facts_of_a_deleted_archive_under_a_kept_subject_are_erased_too() {
 
 #[tokio::test]
 async fn the_earlier_facts_of_a_rebuilt_conversation_are_erased() {
-    // The newest export retitles the conversation and does not carry the part the second export
-    // appended. Deleting the second export rebuilds the conversation, so every earlier fact of it,
-    // the one under the first export included, carried or may carry text that is gone.
+    // Only the second export has the last message, and the newest one retitles the conversation. A
+    // message that current content does not hold stays, so the fact of the newest export carries it.
+    // Deleting the second export removes it, and every earlier fact of the conversation, the one
+    // under the first export included, is replaced by the new one.
+    let mut second = export(1);
+    let messages = second["conversations"][0]["messages"]
+        .as_array_mut()
+        .expect("the conversation lists messages");
+    let mut extra = messages.last().expect("it has a message").clone();
+    extra["id"] = serde_json::json!("message-only-second");
+    messages.push(extra);
     let mut third = export(1);
     third["conversations"][0]["title"] = serde_json::json!("A new title");
-    let imported = import_series("erasure-stale", [export(1), export(2), third]).await;
+    let imported = import_series("erasure-stale", [export(1), second, third]).await;
     let pool = imported.series.pool();
     let published = publish_all(pool).await;
     let first_fact = sequence_of(

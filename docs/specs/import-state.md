@@ -67,10 +67,17 @@ that a [privacy deletion](privacy-deletion.md) leaves.
   parents and parts, and the name of a stored project document stay as they are.
 - With equal times, or when one side has no readable time, the content that is written last is the current one. The
   synthetic schema has no `updated_at`, so this always holds for it.
+- Current content decides each message it holds: role, model, time, parent and parts become exactly its own, and a part
+  that it does not have is removed. An equal part keeps its row, and a changed one gets a new id. Messages that it does
+  not hold stay. The place of a message in the list stays as its first import gave it.
 - What only the older archive has still arrives: a project, a conversation, a message, a project document, and the bytes
   of a document that was only a reference. Such a message keeps its own parent.
-- An Artifact and a project document have no time of a change. An Artifact follows its conversation: versions that only
-  the older archive has go before the stored ones, so the latest version stays the latest.
+- An Artifact and a project document have no time of a change. An Artifact follows its conversation: current
+  content brings its title, type and language. Versions that only the older archive has go before the stored ones, so
+  the latest version stays the latest.
+- Equal content from another archive changes nothing: no part row, no revision and no fact. A revision is written when
+  the current content changes, or for history that no archive had shown.
+- A version of an Artifact is written once. Another text under the id of a stored version is not taken over.
 - Knowledge gets a fact only when the current record changed. A record that became history alone causes none. When the
   older archive adds a message, the conversation is announced again with its current title and that message.
 - The operation ends with the result of its import in every case.
@@ -80,5 +87,5 @@ that a [privacy deletion](privacy-deletion.md) leaves.
 - The archive keeps no list of what was deleted. An archive that is sent after a privacy deletion and holds a deleted
   record brings it back.
 
-Tests: `crates/claude-archive/tests/newer_content.rs`, `crates/claude-archive/tests/import_state.rs`, `crates/claude-archive/tests/import_again.rs`, `crates/claude-archive/tests/import_failure.rs`,
+Tests: `crates/claude-archive/tests/newer_content.rs`, `crates/claude-archive/tests/message_text.rs`, `crates/claude-archive/tests/import_state.rs`, `crates/claude-archive/tests/import_again.rs`, `crates/claude-archive/tests/import_failure.rs`,
 `crates/claude-archive/tests/claude_export_import.rs`, `services/claude-archive/tests/boot.rs`.
