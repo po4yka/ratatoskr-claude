@@ -27,16 +27,22 @@ stops the publisher and the process.
 - The owner is the Platform user of the archive account. An account without a mapping emits no fact.
 - Every subject fact carries the export digest and the parser name and version, and references instead of raw
   archive bytes.
-- A conversation fact carries the prose of its messages. A tool call goes out with its name and a tool result with
+- A conversation fact carries the whole prose of its messages. A control character that the contract refuses, so each one
+  except a tab or a line break, becomes a space. The archive keeps the text as it came.
+- One `text` or `markdown` part holds at most 65536 bytes. Longer prose goes out as consecutive parts of the same kind,
+  which together are the whole text. The cut is after the last white space that fits, because Knowledge puts a line break
+  between two parts, and in a text without white space it is at a character. An empty text goes out as an unknown part
+  `unrepresentable_part`.
+- A tool call goes out with its name and a tool result with
   its outcome, both with the provider id when there is one. Any other block goes out as an unknown part
   `withheld_part` with its `source_kind` and `byte_size`. The archive keeps the content, which can be larger than
   a fact may be. An `unknown` part travels verbatim.
 - The text of an attachment goes out as a `text` part in the place of the attachment, so after the own text of its message.
   The first line is `Attachment: ` and the file name, or `Attachment without a name`. It tells a document from the
-  words of the owner. A control character of the text or the name becomes a space, except a tab or a line break of the text.
+  words of the owner. A control character of the text becomes a space as in prose, and in the name each one does.
   An attachment without text goes out as a `withheld_part`. The text of thinking, tool calls and tool results
   never goes out.
-- One `text` part holds at most 65536 bytes, its first line included. A longer attachment is cut at a character, and a
+- The part of an attachment holds at most 65536 bytes with its first line. A longer attachment is cut at a character, and a
   `withheld_part` with the size of the rest follows. It is cut and not left out, because the start says what the document
   is. It is not split into more parts, because one document would then outweigh its conversation.
 - When the fact is over the event limit, the text of the largest attachment goes first, then of the next one, until the
@@ -127,6 +133,7 @@ Planned: the store for these links exists, but the process does not consume the 
 
 Tests: `crates/claude-archive/tests/events.rs`, `crates/claude-archive/tests/contract_projection.rs`,
 `crates/claude-archive/tests/projection_subjects.rs`, `crates/claude-archive/tests/attachment_facts.rs`,
+`crates/claude-archive/tests/message_text_facts.rs`,
 `crates/claude-archive/tests/artifact_identity.rs`,
 `crates/claude-archive/tests/operation_outbox.rs`, `crates/claude-archive/tests/pump_health.rs`,
 `crates/claude-archive/tests/inbox_prefix.rs`, `crates/claude-archive/tests/stream_sequence.rs`,
