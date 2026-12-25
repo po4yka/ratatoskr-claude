@@ -12,6 +12,7 @@
 //! Acquisition order, for every transaction in this crate: the tenant lock first (the archive account id for importers, the request's tenant reference for deletion), then the erasure gate, then digest locks in ascending digest order. No path takes them in another order, so the order has no cycle.
 
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
 use sha2::{Digest as _, Sha256};
 use sqlx::{Postgres, Transaction};
@@ -71,27 +72,34 @@ pub(crate) async fn close_erasure_gate(
     Ok(())
 }
 
+/// Reads every column that names a blob. A test compares it with the columns of the schema.
+///
+/// `privacy_deletion_items.blob_ref` is not here: it names what a deletion erases.
+pub const REFERENCES: &str =
+    "select k.key from unnest($1::text[]) as k(key)
+     where exists (select 1 from claude_archive.exports e where e.blob_ref = k.key)
+        or exists (select 1 from claude_archive.extracted_artifacts x where x.blob_ref = k.key)
+        or exists (select 1 from claude_archive.project_sources s where s.blob_ref = k.key)
+        or exists (select 1 from claude_archive.content_parts p where p.blob_ref = k.key)
+        or exists (select 1 from claude_archive.artifact_versions v where v.blob_ref = k.key)
+        or exists (select 1 from claude_archive.entity_versions n where n.blob_refs @> array[k.key])
+        or exists (select 1 from claude_archive.assets a where a.blob_ref = k.key)
+        or exists (select 1 from claude_archive.projects pr where pr.instructions_blob_ref = k.key)
+        or exists (select 1 from claude_archive.privacy_deletion_requests r where r.evidence_blob_ref = k.key)
+        or exists (select 1 from claude_archive.privacy_deletion_audits d where d.evidence_blob_ref = k.key)
+        or exists (select 1 from claude_archive.portable_exports o where o.output_blob_ref = k.key)";
+
 /// The keys (`sha256/<hex>`) among `keys` that a surviving row still references.
 ///
 /// This is the one reference check: the row-removal phase of a deletion and the eraser both call it, so what planning retains and what erasure re-checks cannot disagree.
 pub(crate) async fn referenced_among(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut sqlx::PgConnection,
     keys: &[String],
 ) -> Result<BTreeSet<String>, sqlx::Error> {
-    let referenced: Vec<String> = sqlx::query_scalar(
-        "select k.key from unnest($1::text[]) as k(key)
-         where exists (select 1 from claude_archive.exports e where e.blob_ref = k.key)
-            or exists (select 1 from claude_archive.extracted_artifacts x where x.blob_ref = k.key)
-            or exists (select 1 from claude_archive.project_sources s where s.blob_ref = k.key)
-            or exists (select 1 from claude_archive.content_parts p where p.blob_ref = k.key)
-            or exists (select 1 from claude_archive.artifact_versions v where v.blob_ref = k.key)
-            or exists (select 1 from claude_archive.entity_versions n where n.blob_refs @> array[k.key])
-            or exists (select 1 from claude_archive.assets a where a.blob_ref = k.key)
-            or exists (select 1 from claude_archive.projects pr where pr.instructions_blob_ref = k.key)",
-    )
-    .bind(keys)
-    .fetch_all(&mut **tx)
-    .await?;
+    let referenced: Vec<String> = sqlx::query_scalar(REFERENCES)
+        .bind(keys)
+        .fetch_all(tx)
+        .await?;
     Ok(referenced.into_iter().collect())
 }
 
@@ -138,7 +146,7 @@ pub(crate) fn confirm(
 }
 
 /// How many digests one transaction of [`erase_unreferenced`] locks.
-const ERASE_BATCH: usize = 100;
+pub(crate) const ERASE_BATCH: usize = 100;
 
 /// Notes that a row stopped naming the blob `key`. After the commit, [`erase_unreferenced`] decides
 /// whether another row still names it.
@@ -162,23 +170,57 @@ pub(crate) async fn erase_unreferenced(
 ) -> Result<(), BlobRegistrationError> {
     let digests: Vec<String> = digests.into_iter().collect();
     for batch in digests.chunks(ERASE_BATCH) {
-        let mut tx = pool.begin().await?;
-        close_erasure_gate(&mut tx).await?;
-        for digest in batch {
-            blob_lock(&mut tx, digest).await?;
+        let outcome = erase_batch(pool, store, batch, None).await?;
+        if let Some(error) = outcome.failed.into_iter().next() {
+            return Err(error.into());
         }
-        let keys: Vec<String> = batch.iter().map(|hex| format!("sha256/{hex}")).collect();
-        let named = referenced_among(&mut tx, &keys).await?;
-        for (digest, key) in batch.iter().zip(&keys) {
-            if !named.contains(key)
-                && let Ok(blob) = store.locate(digest)
-            {
-                let _erased = store.erase(&blob)?;
-            }
-        }
-        tx.commit().await?;
     }
     Ok(())
+}
+
+/// What [`erase_batch`] did.
+#[derive(Debug, Default)]
+pub(crate) struct Erasure {
+    pub(crate) erased: u64,
+    /// One error for each blob that no row names and that is still there.
+    pub(crate) failed: Vec<StoreError>,
+}
+
+/// Erases each blob of one sorted batch that no row names, and that was written before
+/// `written_before` when there is such a limit. It looks at both under the locks.
+pub(crate) async fn erase_batch(
+    pool: &sqlx::PgPool,
+    store: &BlobStore,
+    batch: &[String],
+    written_before: Option<SystemTime>,
+) -> Result<Erasure, sqlx::Error> {
+    let mut outcome = Erasure::default();
+    let mut tx = pool.begin().await?;
+    close_erasure_gate(&mut tx).await?;
+    for digest in batch {
+        blob_lock(&mut tx, digest).await?;
+    }
+    let keys: Vec<String> = batch.iter().map(|hex| format!("sha256/{hex}")).collect();
+    let named = referenced_among(&mut tx, &keys).await?;
+    for (digest, key) in batch.iter().zip(&keys) {
+        if named.contains(key) {
+            continue;
+        }
+        if let Some(limit) = written_before
+            && store
+                .written_at(digest)
+                .is_ok_and(|written| written >= limit)
+        {
+            continue;
+        }
+        match store.locate(digest).and_then(|blob| store.erase(&blob)) {
+            Ok(_) => outcome.erased += 1,
+            Err(StoreError::Missing { .. }) => {}
+            Err(error) => outcome.failed.push(error),
+        }
+    }
+    tx.commit().await?;
+    Ok(outcome)
 }
 
 /// [`erase_unreferenced`] after a commit. The commit stands when the erasure fails, so that is not an
@@ -211,4 +253,42 @@ fn restore(
         .ok_or(BlobRegistrationError::Erased { digest_hex })?;
     store.store(reference.media_type.clone(), bytes)?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use crate::MediaType;
+    use crate::blob_store::scratch;
+    use crate::test_support::TestDatabase;
+
+    #[tokio::test]
+    async fn a_blob_that_cannot_be_located_is_counted_and_a_missing_one_is_not() {
+        let db = TestDatabase::create().await.expect("a disposable database");
+        let (root, outside) = (
+            scratch::temp_root("erase-link"),
+            scratch::temp_root("erase-outside"),
+        );
+        let store = BlobStore::open(&root).expect("the blob store opens");
+        let media_type = MediaType::parse("text/plain").expect("a media type");
+        let linked = store
+            .store(media_type, b"linked")
+            .expect("the bytes are stored")
+            .digest_hex;
+        let folder = root.join("sha256").join(linked.split_at(2).0);
+        let moved = outside.join("folder");
+        std::fs::create_dir_all(&outside).expect("the other folder is made");
+        std::fs::rename(&folder, &moved).expect("the folder moves");
+        std::os::unix::fs::symlink(&moved, &folder).expect("the folder becomes a link");
+        let batch = [linked, "0".repeat(64)];
+        let outcome = erase_batch(db.database.pool(), &store, &batch, None).await;
+        let left = moved.read_dir().map_or(0, Iterator::count);
+        db.cleanup().await.expect("cleanup succeeds");
+        scratch::remove(&root);
+        scratch::remove(&outside);
+
+        let counts = outcome.map(|outcome| (outcome.erased, outcome.failed.len()));
+        assert_eq!(counts.ok(), Some((0, 1)));
+        assert_eq!(left, 1, "nothing outside the store is erased");
+    }
 }

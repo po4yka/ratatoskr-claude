@@ -38,6 +38,7 @@ How the `ratatoskr-claude-archive` process starts, what it reports about its hea
 | `database` | The last probe answered. One runs every 5 seconds | `unreachable` |
 | `blob_store` | The last probe could write. One runs every 5 seconds | `not_writable` |
 | `initial_import_worker` | The last pass of the import worker succeeded | `import_failed` |
+| `blob_sweep` | The task runs. A failed pass is logged and changes nothing | |
 | `outbox` | The last pass that needed the broker published | `publish_failed` |
 | `bus` | The first connection of the consumers was made | `disconnected` |
 | `ratatoskr_claude_deletion_acks` | The consumer reads its durable | `message_overdue` |
@@ -62,6 +63,8 @@ How the `ratatoskr-claude-archive` process starts, what it reports about its hea
 - The relay of the outbox is this service's own and not the one of the crate. An erasure needs the stream sequence of
   every published copy of a fact and has to wait for a publication in flight, and a tombstone is sent again until
   Knowledge answers. The relay deletes no published row by age. ADR-0012 of `ratatoskr-contracts` records this.
+
+- `blob_sweep` erases [what no row names](blob-store.md#blobs-that-no-row-names), at the start and then every 24 hours.
 
 ## Shutdown
 

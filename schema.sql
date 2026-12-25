@@ -39,6 +39,21 @@ comment on schema claude_archive is
     'import runs, projects and project knowledge sources, conversation graphs, Artifacts, assets, '
     'revisions, tombstones, completeness evidence, and the event machinery.';
 
+-- One row: when this definition was applied. A file of the blob store from before that time belongs
+-- to an earlier database, whose rows this one does not have.
+create table claude_archive.database_origin (
+    singleton  boolean     primary key default true check (singleton),
+    created_at timestamptz not null default now(),
+    -- When the last complete pass of the blob sweep began. In a restored database it is as old as the
+    -- backup.
+    last_sweep_at timestamptz
+);
+
+insert into claude_archive.database_origin default values;
+
+comment on table claude_archive.database_origin is
+    'When the database was created. The blob sweep erases no file that is older.';
+
 -- ---------------------------------------------------------------------------------------------
 -- accounts
 -- ---------------------------------------------------------------------------------------------

@@ -82,7 +82,7 @@ that a [privacy deletion](privacy-deletion.md) leaves.
   only a version that no other archive has, and an equal text keeps its row.
 - A blob that a replaced document or version named is erased after the commit. It stays while another row, or the
   snapshot of a version that an archive presented, names it. When the erasure fails, the import stands, the service logs
-  `blob_kept`, and the blob stays without a row.
+  `blob_kept`, and [the daily pass](blob-store.md#blobs-that-no-row-names) erases the blob later.
 - Knowledge gets a fact only when the current record changed. A record that became history alone causes none. When the
   older archive adds a message, the conversation is announced again with its current title and that message.
 - The operation ends with the result of its import in every case.
