@@ -1,6 +1,6 @@
 //! The versions of the records that cumulative exports share (XR-021 CONTRACTS.md R4-03).
 //!
-//! A project or conversation is one row per account however many exports contain it, and the row
+//! A project, conversation or Artifact is one row per account however many exports contain it, and the row
 //! holds the content that the provider changed last ([`standing`]). Each export that observes the record names the
 //! digest of the version it presented, and `entity_versions` keeps one snapshot per distinct
 //! digest while some export names it. A privacy deletion that removes the export which wrote the
@@ -23,6 +23,28 @@ type Tx<'a> = Transaction<'a, Postgres>;
 /// The observation kinds that carry a version.
 pub(crate) const PROJECT: &str = "project";
 pub(crate) const CONVERSATION: &str = "conversation";
+pub(crate) const ARTIFACT: &str = "artifact";
+
+/// What one export presented of an Artifact: the names on its row and its versions in order. The
+/// contents of a version stay in `artifact_versions`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ArtifactVersions {
+    pub(crate) title: Option<String>,
+    pub(crate) artifact_type: Option<String>,
+    pub(crate) language: Option<String>,
+    pub(crate) versions: Vec<String>,
+    pub(crate) parser_name: String,
+    pub(crate) parser_version: String,
+}
+
+impl ArtifactVersions {
+    /// The digest of the names and versions, which excludes the parser stamp.
+    pub(crate) fn digest(&self) -> String {
+        let content =
+            serde_json::json!([self.title, self.artifact_type, self.language, self.versions]);
+        encode_hex(&Sha256::digest(content.to_string().as_bytes()))
+    }
+}
 
 /// What one export presented of a project: the content of the project row and the parser stamp
 /// the row carries with it.

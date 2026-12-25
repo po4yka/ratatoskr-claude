@@ -20,9 +20,9 @@ use crate::stream_erasure::{ErasureRequest, drop_published_fact_rows};
 /// `every_foreign_key_into_deletion_roots_is_handled` compares this list with `pg_constraint`, so
 /// a new foreign key cannot reach production without deletion learning about it.
 ///
-/// `entity_versions` has no foreign key (its `entity_id` names a project or a conversation by
-/// kind), so it is not listed: `restore_retained_versions` drops the versions of records that no
-/// longer exist.
+/// `entity_versions` has no foreign key (its `entity_id` names a project, a conversation or an
+/// Artifact by kind), so it is not listed: `restore_retained_versions` drops the versions of
+/// records that no longer exist.
 pub(super) const HANDLED_REFERENCES: &[(&str, &str)] = &[
     // Deleted with their export, import run or account by `delete_inventory_rows`.
     ("exports", "account_ref"),

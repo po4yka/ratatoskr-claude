@@ -81,29 +81,33 @@ registrar still holds. Without them the registration fails with a retryable clas
 
 ## Survivors
 
-Several exports share one row per project and conversation, so a deletion must not leave the deleted export's
+Several exports share one row per project, conversation and Artifact, so a deletion must not leave the deleted export's
 text in a row it keeps.
 
-- Each export records the digest of every project and conversation version it presented. `entity_versions` keeps
-  one snapshot per distinct version while an export names it. A tenant deletion leaves none.
+- Each export records the digest of every project and conversation version it presented, and of the title, type,
+  language and version list of every Artifact. `entity_versions` keeps one snapshot per distinct version while an
+  export names it. A tenant deletion leaves none.
 - Every kept project whose current digest no retained export presented takes the retained version that
   the provider changed last ([which content is current](import-state.md#which-content-is-current)). A kept
-  conversation is written again from the retained versions in export order when that is the case, and also when
-  a deleted export observed it, because its content parts are append-only. The row, content parts, revisions and
-  snapshots then hold only retained content.
+  conversation or Artifact is written again from the retained versions, in the order the exports arrived and with the
+  rules of an import, when that is the case and also when a deleted export observed it. The titles, messages, parts and
+  version order are then those of an import of the retained exports alone.
+- One gap is open: a version of an Artifact is written once, so when a deleted export brought it first, its stored
+  text and raw record stay as that export wrote them, also when a retained export has another text under the same id.
 - The remaining facts of a deleted archive are removed from the outbox under retained subjects too.
 - Knowledge drops everything announced under a tombstoned archive. Each surviving project, conversation and
   Artifact whose latest fact names a deleted archive is therefore announced again as `updated`, in the same
   transaction and stamped after the tombstone. The fact carries the restored content, and its
   `import_provenance` names the earliest retained export that presented it and that archive's recorded owner.
 - A survivor whose latest fact already names a retained archive is not announced again, except when the
-  restored conversation differs from that fact.
+  restored conversation or Artifact differs from that fact.
 - Only rows of the accounts the request owns are read or rewritten.
 
 Tests: `crates/claude-archive/tests/privacy_deletion.rs`,
 `crates/claude-archive/tests/privacy_deletion_owner.rs`,
 `crates/claude-archive/tests/privacy_deletion_survivors.rs`,
 `crates/claude-archive/tests/privacy_deletion_survivor_content.rs`,
+`crates/claude-archive/tests/message_text.rs`,
 `crates/claude-archive/tests/privacy_deletion_restore_scope.rs`,
 `crates/claude-archive/tests/announced_subjects.rs`,
 `services/claude-archive/tests/privacy_delete_command.rs`,

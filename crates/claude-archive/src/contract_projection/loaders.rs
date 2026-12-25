@@ -199,6 +199,34 @@ pub(super) async fn latest_envelope(
         .map_err(ReparseError::from)
 }
 
+/// Every fact row of one identity of one tenant, found as [`latest_envelope`] finds the latest one.
+pub(super) async fn fact_ids(
+    transaction: &mut Transaction<'_, Postgres>,
+    owner: TenantRef,
+    aggregate_type: &str,
+    aggregate_id: &str,
+    event_types: [&str; 2],
+    scope: Option<&ArtifactScope>,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select event_id from claude_archive.outbox_events
+         where tenant_ref = $1 and aggregate_type = $2 and aggregate_id = $3
+           and event_type = any($4)
+           and (not $5
+                or ((envelope #>> '{payload,artifact,conversation_ref}') is not distinct from $6
+                    and (envelope #>> '{payload,artifact,project_ref}') is not distinct from $7))",
+    )
+    .bind(owner.to_string())
+    .bind(aggregate_type)
+    .bind(aggregate_id)
+    .bind(event_types.as_slice())
+    .bind(scope.is_some())
+    .bind(scope.and_then(|scope| scope.conversation_ref.as_deref()))
+    .bind(scope.and_then(|scope| scope.project_ref.as_deref()))
+    .fetch_all(&mut **transaction)
+    .await
+}
+
 /// Whether the latest head enqueued for this archive already says what `head` says about
 /// completeness.
 pub(super) async fn head_already_announced(

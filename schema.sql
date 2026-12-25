@@ -403,6 +403,7 @@ create table claude_archive.artifacts (
     local_backup_status  text        not null default 'reference_only',
     parser_name          text,
     parser_version       text,
+    content_digest       text,
     first_seen_at        timestamptz not null default now(),
     last_seen_at         timestamptz not null default now(),
     constraint artifacts_parser_stamp_check
@@ -420,6 +421,9 @@ comment on table claude_archive.artifacts is
     'Artifact identity separate from assistant text; versions carry the contents.';
 comment on column claude_archive.artifacts.account_id is
     'The account that owns the Artifact. With the scope (message, conversation, project or none) and the provider id it is the identity of the Artifact, so a later export of the same account observes this row instead of inserting another.';
+comment on column claude_archive.artifacts.content_digest is
+    'Digest of the title, type, language and list of versions that the row holds now. '
+    'entity_versions keeps the ones each retained export presented.';
 comment on column claude_archive.artifacts.local_backup_status is
     'Evidence-derived local preservation result, independent of authorization or connectivity.';
 
@@ -647,16 +651,16 @@ create table claude_archive.export_observations (
 comment on table claude_archive.export_observations is
     'Explicit raw-export provenance for every normalized subject observation.';
 comment on column claude_archive.export_observations.content_digest is
-    'The digest of the version of a project or conversation this export presented, naming a row of '
+    'The digest of the version of a project, conversation or Artifact this export presented, naming a row of '
     'entity_versions. Null for every other subject kind.';
 
--- The content each export presented for a project or conversation, one row per distinct version.
--- The shared row of the record holds only the newest version, so this is what a privacy deletion
--- restores a record from when the export that wrote the newest version is deleted (XR-021
--- CONTRACTS.md R4-03). A version lives exactly as long as some export names its digest; the
--- deletion removes the rest, so no content of a deleted export survives here. There is no foreign
--- key: entity_id names a project or a conversation by kind, and deletion removes the versions of
--- records that no longer exist.
+-- The content each export presented for a project or conversation, and the names and version list
+-- of an Artifact, one row per distinct version. The shared row holds only the current version, so
+-- this is what a privacy deletion restores a record from when the export that wrote the current
+-- version is deleted (XR-021 CONTRACTS.md R4-03). A version lives exactly as long as some export
+-- names its digest; the deletion removes the rest, so no content of a deleted export survives here.
+-- There is no foreign key: entity_id names a project, a conversation or an Artifact by kind, and
+-- deletion removes the versions of records that no longer exist.
 create table claude_archive.entity_versions (
     entity_kind    text        not null,
     entity_id      uuid        not null,
@@ -664,11 +668,11 @@ create table claude_archive.entity_versions (
     snapshot       jsonb       not null,
     recorded_at    timestamptz not null default now(),
     constraint entity_versions_pkey primary key (entity_kind, entity_id, content_digest),
-    constraint entity_versions_kind_check check (entity_kind in ('project', 'conversation'))
+    constraint entity_versions_kind_check check (entity_kind in ('project', 'conversation', 'artifact'))
 );
 
 comment on table claude_archive.entity_versions is
-    'One snapshot per distinct version of a project or conversation while some export names it.';
+    'One snapshot per distinct version of a project, conversation or Artifact while some export names it.';
 
 create table claude_archive.extracted_artifacts (
     extracted_artifact_id uuid        primary key,
