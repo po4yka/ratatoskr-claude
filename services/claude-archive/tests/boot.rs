@@ -26,17 +26,18 @@ fn test_database_url() -> String {
         .unwrap_or_else(|_| "postgres://claude:claude@127.0.0.1:5438/claude".to_owned())
 }
 
-/// A distinct loopback port per test run: derived from the pid so parallel
-/// binaries never collide, well above the ephemeral-reservation zone used by
-/// sibling services.
+/// The operator port of a test, from 20000 to 31999.
+///
+/// The process id tells parallel test binaries apart, and `slot` the tests of one binary. The ports
+/// are below 32768, where Linux begins to give ports to outgoing connections: a listener cannot bind
+/// a port that a connection to the database holds.
 fn listen_port(slot: u16) -> u16 {
-    29000 + u16::try_from(std::process::id() % 5_000).unwrap_or(0) + slot * 5_000
+    20_000 + u16::try_from(std::process::id() % 3_000).unwrap_or(0) * 4 + slot * 2
 }
 
-/// The receipt listener's port, in its own range so it never equals the operator port. Tests run
-/// in parallel inside one process, so each takes its own `slot`.
+/// The receipt listener's port, next to the operator port.
 fn receipt_port(slot: u16) -> u16 {
-    listen_port(slot) + 10_000
+    listen_port(slot) + 1
 }
 
 fn valid_environment(
