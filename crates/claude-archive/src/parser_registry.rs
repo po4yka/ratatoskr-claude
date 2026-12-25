@@ -389,7 +389,8 @@ fn compatible(
             .all(|capability| descriptor.capabilities.contains(capability))
 }
 
-fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+/// Orders two declared versions: number by number, or as text when one is no list of numbers.
+pub(crate) fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
     let components = |version: &str| {
         version
             .split('.')

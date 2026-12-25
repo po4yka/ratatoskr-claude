@@ -4,32 +4,64 @@
 //! import appear together or not at all. Each record has its own savepoint: a record that the
 //! database refuses is counted as unreadable and the next one is stored.
 
+use std::collections::BTreeSet;
+
 use sqlx::{Acquire as _, Postgres, Transaction};
 use uuid::Uuid;
 
-use super::report::{completeness_status, summary_from};
-use super::{ImportFailure, InitialImportInput, InitialImportWorker, is_permanent_import_error};
+use super::report::{record_outcome, summary_from};
+use super::{ExportRecord, ImportFailure, InitialImportInput, InitialImportWorker, Selected};
+use super::{is_permanent_import_error, record_evidence};
 use crate::claude_export::reader::{ExportStream, Item};
 use crate::claude_export::{Fragment, ListedPart, SCHEMA_IDENTIFIER};
 use crate::completeness::{add_counts, status_for, warnings_for};
-use crate::contract_projection::{ImportProjection, ReportView};
+use crate::contract_projection::ImportProjection;
 use crate::import_artifacts::{persist_artifacts, referenced_blobs, staged_bytes};
 use crate::initial_projection::persist_initial_projection;
-use crate::reparse::{ReparseError, ReparsePlan, compare, current_conversation, decode_hex};
+use crate::reparse::{REPARSE_CAPABILITIES, ReparseError, decode_hex, read_parser_evidence};
 use crate::{
     ArchiveCompletenessReport, ArchiveInventory, BlobRef, CompletenessCounts, CompletenessWarning,
-    DetectedSchema, ParserIdentity,
+    DetectedSchema, MediaType, ParserExecutionInput, ParserIdentity,
 };
 
 /// What the records of one import added up to.
 #[derive(Debug, Default)]
-struct Tally {
+pub(crate) struct Tally {
     counts: CompletenessCounts,
     /// The codes of the knowledge files, each once.
     warnings: Vec<CompletenessWarning>,
-    unconfirmed_parts: Vec<String>,
+    pub(crate) unconfirmed_parts: Vec<String>,
     /// The digests of every blob the import stored or found.
-    blobs: std::collections::BTreeSet<String>,
+    pub(crate) stored: BTreeSet<String>,
+    /// The digests of the blobs that a row named before this import, or that a refused record left.
+    pub(crate) released: BTreeSet<String>,
+}
+
+impl Tally {
+    fn add(&mut self, report: ArchiveCompletenessReport) {
+        add_counts(&mut self.counts, &report.counts);
+        for warning in report.warnings {
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+    }
+
+    /// The completeness report of the whole archive.
+    pub(crate) fn report(&self, archive_id: Uuid) -> ArchiveCompletenessReport {
+        let mut warnings = self.warnings.clone();
+        for warning in warnings_for(&self.counts) {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
+        ArchiveCompletenessReport {
+            archive_identity: archive_id.to_string(),
+            status: status_for(&self.counts),
+            counts: self.counts.clone(),
+            warnings,
+        }
+    }
 }
 
 impl InitialImportWorker {
@@ -42,12 +74,8 @@ impl InitialImportWorker {
         inventory: ArchiveInventory,
     ) -> Result<(), ImportFailure> {
         let target = self.stream_parser(input).map_err(ImportFailure::Prepare)?;
-        let mut stream = ExportStream::open(
-            self.blobs.clone(),
-            raw.clone(),
-            inventory,
-            self.limits.max_record_bytes,
-        );
+        let owner = (input.account_id, input.export_id);
+        let mut stream = self.open_stream(&raw, inventory);
         let persist = |error: sqlx::Error| ImportFailure::Persist(error.into());
         let mut tx = self.pool.begin().await.map_err(persist)?;
         if !lock_run(&mut tx, input.account_id, run_id)
@@ -56,7 +84,6 @@ impl InitialImportWorker {
         {
             return Ok(());
         }
-        let mut plan = ReparsePlan::for_record(input.account_id, input.export_id, target, raw);
         let mut tally = Tally::default();
         loop {
             if self
@@ -66,7 +93,7 @@ impl InitialImportWorker {
             {
                 tx.rollback().await.map_err(persist)?;
                 return self
-                    .discard(tally.blobs)
+                    .discard(tally.stored)
                     .await
                     .map_err(ImportFailure::Persist);
             }
@@ -77,23 +104,94 @@ impl InitialImportWorker {
             else {
                 break;
             };
-            match item {
-                Item::Manifest(parts) => self
-                    .confirm_parts(&mut tx, input.account_id, parts, &mut tally)
-                    .await
-                    .map_err(persist)?,
-                Item::Fragment(fragment) => self
-                    .store_record(&mut tx, input.archive_id, &mut plan, *fragment, &mut tally)
-                    .await
-                    .map_err(ImportFailure::Persist)?,
-            }
+            self.store_item(&mut tx, owner, item, &mut tally)
+                .await
+                .map_err(ImportFailure::Persist)?;
         }
         if !stream.recognized() {
             return Err(ImportFailure::Prepare(ReparseError::Conflict));
         }
-        self.finish(tx, run_id, input, &plan, tally)
+        self.finish(tx, run_id, input, (&raw, &target), tally)
             .await
             .map_err(ImportFailure::Persist)
+    }
+
+    fn open_stream(&self, raw: &BlobRef, inventory: ArchiveInventory) -> ExportStream {
+        ExportStream::open(
+            self.blobs.clone(),
+            raw.clone(),
+            inventory,
+            self.limits.max_record_bytes,
+        )
+    }
+
+    /// Stores what the target parser of a reparse reads from the archive, as an import does. The
+    /// caller holds the tenant lock and the shared erasure gate.
+    pub(crate) async fn store_again(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        selected: &Selected,
+        inventory: ArchiveInventory,
+        tally: &mut Tally,
+    ) -> Result<(), ReparseError> {
+        let owner = (selected.account_id, selected.export_id);
+        let Some(parser) =
+            self.registry
+                .find_exact(&selected.target, &selected.detected, &REPARSE_CAPABILITIES)
+        else {
+            // The parser that reads one record after the other has no executor.
+            if selected.detected.identifier() != SCHEMA_IDENTIFIER {
+                return Err(ReparseError::Conflict);
+            }
+            let mut stream = self.open_stream(&selected.raw, inventory);
+            while let Some(item) = stream.next().await? {
+                self.store_item(tx, owner, item, tally).await?;
+            }
+            return stream
+                .recognized()
+                .then_some(())
+                .ok_or(ReparseError::Conflict);
+        };
+        let evidence = read_parser_evidence(&self.blobs.read(&selected.raw)?, &inventory)?;
+        let parsed = parser.execute(ParserExecutionInput {
+            detected_schema: &selected.detected,
+            evidence: &evidence,
+        })?;
+        if parsed.parser.parser_identifier != selected.target.identifier()
+            || parsed.parser.parser_version != selected.target.version()
+        {
+            return Err(ReparseError::Conflict);
+        }
+        let blob = self
+            .blobs
+            .store(MediaType::parse("application/json")?, &evidence)?;
+        tally.stored.insert(blob.digest_hex.clone());
+        crate::blob_protocol::confirm(&self.blobs, &[&blob], &[evidence.as_slice()])?;
+        record_evidence(tx, selected.export_id, &blob).await?;
+        let record = ExportRecord {
+            account_id: selected.account_id,
+            export_id: selected.export_id,
+            parsed,
+        };
+        let Tally {
+            stored, released, ..
+        } = tally;
+        let report = self.store_parsed(tx, &record, stored, released).await?;
+        tally.add(report);
+        Ok(())
+    }
+
+    async fn store_item(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        owner: (Uuid, Uuid),
+        item: Item,
+        tally: &mut Tally,
+    ) -> Result<(), ReparseError> {
+        match item {
+            Item::Manifest(parts) => Ok(self.confirm_parts(tx, owner.0, parts, tally).await?),
+            Item::Fragment(fragment) => self.store_record(tx, owner, *fragment, tally).await,
+        }
     }
 
     fn stream_parser(&self, input: &InitialImportInput) -> Result<ParserIdentity, ReparseError> {
@@ -115,30 +213,32 @@ impl InitialImportWorker {
     async fn store_record(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        archive_id: Uuid,
-        plan: &mut ReparsePlan,
+        (account_id, export_id): (Uuid, Uuid),
         fragment: Fragment,
         tally: &mut Tally,
     ) -> Result<(), ReparseError> {
         let Fragment { parsed, findings } = fragment;
-        plan.parsed = parsed;
+        let record = ExportRecord {
+            account_id,
+            export_id,
+            parsed,
+        };
+        let (mut stored, mut released) = (BTreeSet::new(), BTreeSet::new());
         let mut savepoint = tx.begin().await?;
-        match self
-            .store_parsed(&mut savepoint, archive_id, plan, &mut tally.blobs)
-            .await
-        {
+        let result = self
+            .store_parsed(&mut savepoint, &record, &mut stored, &mut released)
+            .await;
+        tally.stored.extend(stored.iter().cloned());
+        match result {
             Ok(report) => {
                 savepoint.commit().await?;
+                tally.released.append(&mut released);
                 add_counts(&mut tally.counts, &findings);
-                add_counts(&mut tally.counts, &report.counts);
-                for warning in report.warnings {
-                    if !tally.warnings.contains(&warning) {
-                        tally.warnings.push(warning);
-                    }
-                }
+                tally.add(report);
             }
             Err(error) if is_record_error(&error) => {
                 savepoint.rollback().await?;
+                tally.released.append(&mut stored);
                 tally.counts.unreadable_records += 1;
                 tracing::warn!(
                     class = "record_refused",
@@ -147,22 +247,23 @@ impl InitialImportWorker {
             }
             Err(error) => return Err(error),
         }
-        plan.parsed = crate::ParsedExport::default();
         Ok(())
     }
 
+    /// Stores everything that `record` holds. `stored` gets the digest of each blob it stored or
+    /// found, and `released` of each that a row named before.
     async fn store_parsed(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        archive_id: Uuid,
-        plan: &mut ReparsePlan,
-        blobs: &mut std::collections::BTreeSet<String>,
+        record: &ExportRecord,
+        stored: &mut BTreeSet<String>,
+        released: &mut BTreeSet<String>,
     ) -> Result<ArchiveCompletenessReport, ReparseError> {
         let mut artifacts = crate::ArtifactReconciler::new(&self.blobs)
-            .reconcile(std::slice::from_ref(&plan.parsed))?;
+            .reconcile(std::slice::from_ref(&record.parsed))?;
         for artifact in &mut artifacts {
             // The reconciler sorts by id and lineage. Here the order of the export is known.
-            if let Some(source) = plan
+            if let Some(source) = record
                 .parsed
                 .artifacts
                 .iter()
@@ -180,7 +281,7 @@ impl InitialImportWorker {
             }
         }
         let ingestor = crate::ProjectKnowledgeIngestor::new(&self.blobs);
-        let outcomes = plan
+        let outcomes = record
             .parsed
             .project_knowledge_files
             .iter()
@@ -188,31 +289,13 @@ impl InitialImportWorker {
             .collect::<Result<Vec<_>, _>>()
             .map_err(ReparseError::KnowledgeIngest)?;
         let references = referenced_blobs(&artifacts, &outcomes);
-        blobs.extend(references.iter().map(|blob| blob.digest_hex.clone()));
-        crate::blob_protocol::confirm(&self.blobs, &references, &staged_bytes(&plan.parsed))?;
-        let current = match plan.parsed.conversations.first() {
-            Some(conversation) => {
-                current_conversation(
-                    tx,
-                    (plan.tenant_id, plan.export_id),
-                    &conversation.external_id,
-                )
-                .await?
-            }
-            None => std::collections::BTreeMap::new(),
-        };
-        plan.report = compare(
-            archive_id,
-            &plan.target,
-            &plan.raw.digest_hex,
-            &current,
-            &plan.parsed,
-        )?;
-        persist_initial_projection(tx, plan, &outcomes).await?;
-        persist_artifacts(tx, plan, &artifacts).await?;
+        stored.extend(references.iter().map(|blob| blob.digest_hex.clone()));
+        crate::blob_protocol::confirm(&self.blobs, &references, &staged_bytes(&record.parsed))?;
+        let repeated = persist_initial_projection(tx, record, &outcomes, released).await?;
+        persist_artifacts(tx, record, &artifacts, &repeated, released).await?;
         Ok(ArchiveCompletenessReport::from_ingest(
             String::new(),
-            &plan.parsed,
+            &record.parsed,
             &outcomes,
         ))
     }
@@ -253,89 +336,26 @@ impl InitialImportWorker {
         mut tx: Transaction<'_, Postgres>,
         run_id: Uuid,
         input: &InitialImportInput,
-        plan: &ReparsePlan,
+        (raw, target): (&BlobRef, &ParserIdentity),
         tally: Tally,
     ) -> Result<(), ReparseError> {
-        let status = status_for(&tally.counts);
-        let mut warnings = tally.warnings;
-        for warning in warnings_for(&tally.counts) {
-            if !warnings.contains(&warning) {
-                warnings.push(warning);
-            }
-        }
-        let report = ArchiveCompletenessReport {
-            archive_identity: input.archive_id.to_string(),
-            status,
-            counts: tally.counts,
-            warnings,
-        };
-        let mut counts = report.counts.to_json();
-        if !tally.unconfirmed_parts.is_empty()
-            && let Some(object) = counts.as_object_mut()
-        {
-            object.insert(
-                "unconfirmed_part_names".to_owned(),
-                serde_json::json!(tally.unconfirmed_parts),
-            );
-        }
-        let codes: Vec<String> = report
-            .warnings
-            .iter()
-            .map(|warning| warning.code.clone())
-            .collect();
-        let missing = report
-            .counts
-            .missing_knowledge_files
-            .saturating_add(report.counts.missing_uploads);
-        sqlx::query(
-            "insert into claude_archive.completeness_reports
-             (report_id, run_id, status, discovered_counts, missing_assets, unknown_variants,
-              warnings)
-             values ($1, $2, $3, $4, $5, $6, $7) on conflict (run_id) do nothing",
+        let report = tally.report(input.archive_id);
+        let view = record_outcome(
+            &mut tx,
+            (run_id, input.export_id),
+            (SCHEMA_IDENTIFIER, target.version()),
+            &report,
+            &tally.unconfirmed_parts,
         )
-        .bind(Uuid::now_v7())
-        .bind(run_id)
-        .bind(completeness_status(status))
-        .bind(&counts)
-        .bind(i32::try_from(missing).unwrap_or(i32::MAX))
-        .bind(i32::try_from(report.counts.unknown_variants).unwrap_or(i32::MAX))
-        .bind(serde_json::json!(codes))
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "update claude_archive.exports set detected_schema = $2, parser_version = $3
-             where export_id = $1",
-        )
-        .bind(input.export_id)
-        .bind(SCHEMA_IDENTIFIER)
-        .bind(plan.target.version())
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "update claude_archive.import_runs
-             set state = $2, warnings = $3, finished_at = now() where run_id = $1",
-        )
-        .bind(run_id)
-        .bind(if status == crate::CompletenessStatus::Complete {
-            "completed"
-        } else {
-            "partial"
-        })
-        .bind(serde_json::json!(codes))
-        .execute(&mut *tx)
         .await?;
         let omitted = ImportProjection {
             users: &self.platform_users,
             account_id: input.account_id,
             export_id: input.export_id,
             archive_id: input.archive_id,
-            raw: &plan.raw,
-            parser: &plan.target,
-            report: ReportView {
-                status: completeness_status(status).to_owned(),
-                counts,
-                warnings: codes,
-            },
+            raw,
+            parser: target,
+            report: view,
             head_always: true,
             max_event_bytes: self.max_event_bytes,
         }
@@ -350,9 +370,11 @@ impl InitialImportWorker {
             )
             .await?
         {
-            self.discard(tally.blobs).await?;
+            self.discard(tally.stored).await
+        } else {
+            crate::blob_protocol::erase_released(&self.pool, &self.blobs, tally.released).await;
+            Ok(())
         }
-        Ok(())
     }
 }
 

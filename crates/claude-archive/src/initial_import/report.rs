@@ -13,10 +13,10 @@ use ratatoskr_operation_contracts::{
     OperationReported, OperationResultKind, OperationResultRef, OperationStatus,
 };
 use sha2::{Digest as _, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::contract_projection::{GapInput, Omitted, gaps_for};
+use crate::contract_projection::{GapInput, Omitted, ReportView, gaps_for};
 use crate::reparse::ReparseError;
 
 /// The warning code of an import that left facts out because they exceed the event limit.
@@ -176,7 +176,7 @@ const fn contract_completeness(status: crate::CompletenessStatus) -> AiArchiveCo
     }
 }
 
-pub(super) const fn completeness_status(status: crate::CompletenessStatus) -> &'static str {
+pub(crate) const fn completeness_status(status: crate::CompletenessStatus) -> &'static str {
     match status {
         crate::CompletenessStatus::Complete => "complete",
         crate::CompletenessStatus::ConversationsComplete => "conversations_complete",
@@ -185,6 +185,77 @@ pub(super) const fn completeness_status(status: crate::CompletenessStatus) -> &'
         crate::CompletenessStatus::Unknown => "unknown",
         crate::CompletenessStatus::FailedValidation => "failed_validation",
     }
+}
+
+/// Writes the completeness report and the terminal state of a run, and which parser read the export.
+/// Returns what the head of the archive says.
+pub(crate) async fn record_outcome(
+    tx: &mut Transaction<'_, Postgres>,
+    (run_id, export_id): (Uuid, Uuid),
+    (schema, parser_version): (&str, &str),
+    report: &crate::ArchiveCompletenessReport,
+    unconfirmed_parts: &[String],
+) -> Result<ReportView, sqlx::Error> {
+    let status = completeness_status(report.status);
+    let mut counts = report.counts.to_json();
+    if !unconfirmed_parts.is_empty()
+        && let Some(object) = counts.as_object_mut()
+    {
+        object.insert(
+            "unconfirmed_part_names".to_owned(),
+            serde_json::json!(unconfirmed_parts),
+        );
+    }
+    let codes: Vec<String> = report
+        .warnings
+        .iter()
+        .map(|warning| warning.code.clone())
+        .collect();
+    let missing = report
+        .counts
+        .missing_knowledge_files
+        .saturating_add(report.counts.missing_uploads);
+    sqlx::query(
+        "insert into claude_archive.completeness_reports
+         (report_id, run_id, status, discovered_counts, missing_assets, unknown_variants, warnings)
+         values ($1, $2, $3, $4, $5, $6, $7) on conflict (run_id) do nothing",
+    )
+    .bind(Uuid::now_v7())
+    .bind(run_id)
+    .bind(status)
+    .bind(&counts)
+    .bind(i32::try_from(missing).unwrap_or(i32::MAX))
+    .bind(i32::try_from(report.counts.unknown_variants).unwrap_or(i32::MAX))
+    .bind(serde_json::json!(codes))
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "update claude_archive.exports set detected_schema = $2, parser_version = $3
+         where export_id = $1",
+    )
+    .bind(export_id)
+    .bind(schema)
+    .bind(parser_version)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "update claude_archive.import_runs
+         set state = $2, warnings = $3, finished_at = now() where run_id = $1",
+    )
+    .bind(run_id)
+    .bind(if report.status == crate::CompletenessStatus::Complete {
+        "completed"
+    } else {
+        "partial"
+    })
+    .bind(serde_json::json!(codes))
+    .execute(&mut **tx)
+    .await?;
+    Ok(ReportView {
+        status: status.to_owned(),
+        counts,
+        warnings: codes,
+    })
 }
 
 pub(super) async fn load_summary(

@@ -9,22 +9,20 @@ mod again;
 mod report;
 mod stream;
 
-use crate::contract_projection::{ImportProjection, ReportView};
+use crate::contract_projection::ImportProjection;
 use crate::import_artifacts::{persist_artifacts, referenced_blobs, register_blobs};
 use crate::initial_projection::persist_initial_projection;
-use crate::reparse::{
-    ReparseError, ReparsePlan, compare, current_projection, decode_hex, encode_hex,
-    read_parser_evidence,
-};
+use crate::reparse::{ReparseError, Selected, decode_hex, encode_hex, read_parser_evidence};
 use crate::{
     ArchiveInspector, BlobRef, BlobStore, DigestAlgorithm, Limits, MediaType, ParserCapability,
     ParserExecutionInput, ParserIdentity, ParserRegistry, PlatformUsers,
 };
-pub(crate) use report::report_cancelled;
 use report::{
-    ImportSummary, completeness_status, enqueue_reports, load_summary, lock_unreported,
-    mark_permanent_failure, report_operations, summary_from,
+    ImportSummary, enqueue_reports, load_summary, lock_unreported, mark_permanent_failure,
+    report_operations, summary_from,
 };
+pub(crate) use report::{completeness_status, record_outcome, report_cancelled};
+pub(crate) use stream::Tally;
 
 /// What an import needs its parser to read.
 const CAPABILITIES: [ParserCapability; 7] = [
@@ -40,17 +38,29 @@ const CAPABILITIES: [ParserCapability; 7] = [
 /// Restart-safe executor for stored raw archives and late operation bindings.
 #[derive(Debug, Clone)]
 pub struct InitialImportWorker {
-    pool: PgPool,
-    blobs: BlobStore,
-    registry: Arc<ParserRegistry>,
+    pub(crate) pool: PgPool,
+    pub(crate) blobs: BlobStore,
+    pub(crate) registry: Arc<ParserRegistry>,
     limits: Limits,
-    platform_users: PlatformUsers,
-    max_event_bytes: usize,
+    pub(crate) platform_users: PlatformUsers,
+    pub(crate) max_event_bytes: usize,
+}
+
+/// What a parser read from an export, a record of it or all of it, with the account and the export
+/// under which it is stored.
+#[derive(Debug)]
+pub(crate) struct ExportRecord {
+    pub(crate) account_id: Uuid,
+    pub(crate) export_id: Uuid,
+    pub(crate) parsed: crate::ParsedExport,
 }
 
 #[derive(Debug)]
 pub(crate) struct PreparedInitialImport {
-    pub(crate) plan: ReparsePlan,
+    pub(crate) record: ExportRecord,
+    target: ParserIdentity,
+    raw: BlobRef,
+    pub(crate) evidence: Vec<u8>,
     pub(crate) evidence_ref: BlobRef,
     completeness: crate::ArchiveCompletenessReport,
     detected: crate::DetectedSchema,
@@ -197,8 +207,7 @@ impl InitialImportWorker {
         {
             let archive_id = input.archive_id;
             let prepared = self
-                .prepare_initial_import(input, raw, &inventory)
-                .await
+                .prepare_initial_import(&input, raw, &inventory)
                 .map_err(ImportFailure::Prepare)?;
             self.persist_initial_import(run_id, archive_id, &prepared)
                 .await
@@ -209,7 +218,10 @@ impl InitialImportWorker {
     }
 
     /// Checks the structure of the raw archive away from the async threads: it is hashed whole.
-    async fn inspect(&self, raw: &BlobRef) -> Result<crate::ArchiveInventory, ReparseError> {
+    pub(crate) async fn inspect(
+        &self,
+        raw: &BlobRef,
+    ) -> Result<crate::ArchiveInventory, ReparseError> {
         let (inspector, blobs, raw) = (
             ArchiveInspector::new(&self.limits),
             self.blobs.clone(),
@@ -238,9 +250,9 @@ impl InitialImportWorker {
         .map_err(ReparseError::from)
     }
 
-    async fn prepare_initial_import(
+    fn prepare_initial_import(
         &self,
-        input: InitialImportInput,
+        input: &InitialImportInput,
         raw: BlobRef,
         inventory: &crate::ArchiveInventory,
     ) -> Result<PreparedInitialImport, ReparseError> {
@@ -288,27 +300,15 @@ impl InitialImportWorker {
         let evidence_ref = self
             .blobs
             .store(MediaType::parse("application/json")?, &evidence)?;
-        let current = current_projection(&self.pool, input.export_id).await?;
-        let report = compare(
-            input.archive_id,
-            &identity,
-            &raw.digest_hex,
-            &current,
-            &parsed,
-        )?;
         Ok(PreparedInitialImport {
-            plan: ReparsePlan {
-                report,
-                tenant_id: input.account_id,
+            record: ExportRecord {
+                account_id: input.account_id,
                 export_id: input.export_id,
-                target: identity,
-                raw,
-                registry_fingerprint: Vec::new(),
-                projection_fingerprint: Vec::new(),
-                plan_fingerprint: Vec::new(),
-                evidence,
                 parsed,
             },
+            target: identity,
+            raw,
+            evidence,
             evidence_ref,
             completeness,
             detected,
@@ -324,26 +324,9 @@ impl InitialImportWorker {
         prepared: &PreparedInitialImport,
     ) -> Result<(), ReparseError> {
         let summary = summary_from(&prepared.completeness);
-        let warnings = serde_json::to_value(
-            prepared
-                .completeness
-                .warnings
-                .iter()
-                .map(|warning| &warning.code)
-                .collect::<Vec<_>>(),
-        )?;
-        let counts = prepared.completeness.counts.to_json();
-        let status = completeness_status(prepared.completeness.status);
-        let terminal_state = if prepared.completeness.status == crate::CompletenessStatus::Complete
-        {
-            "completed"
-        } else {
-            "partial"
-        };
-
         let mut tx = self.pool.begin().await?;
         sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
-            .bind(prepared.plan.tenant_id.to_string())
+            .bind(prepared.record.account_id.to_string())
             .execute(&mut *tx)
             .await?;
         let current_state: String = sqlx::query_scalar(
@@ -360,38 +343,39 @@ impl InitialImportWorker {
             return Ok(());
         }
         register_blobs(&mut tx, &self.blobs, prepared).await?;
-        sqlx::query("insert into claude_archive.extracted_artifacts (extracted_artifact_id,export_id,artifact_index,artifact_kind,blob_ref,content_hash,byte_size) values ($1,$2,0,'entry',$3,$4,$5) on conflict (export_id,artifact_index) do nothing")
-            .bind(Uuid::now_v7()).bind(prepared.plan.export_id).bind(format!("sha256/{}",prepared.evidence_ref.digest_hex))
-            .bind(decode_hex(&prepared.evidence_ref.digest_hex).ok_or(ReparseError::Conflict)?)
-            .bind(i64::try_from(prepared.evidence_ref.length_bytes).map_err(|_| ReparseError::Conflict)?).execute(&mut *tx).await?;
-        persist_initial_projection(&mut tx, &prepared.plan, &prepared.knowledge_outcomes).await?;
-        persist_artifacts(&mut tx, &prepared.plan, &prepared.artifacts).await?;
-        sqlx::query("insert into claude_archive.completeness_reports (report_id,run_id,status,discovered_counts,missing_assets,unknown_variants,warnings) values ($1,$2,$3,$4,$5,$6,$7) on conflict (run_id) do nothing")
-            .bind(Uuid::now_v7()).bind(run_id).bind(status).bind(&counts)
-            .bind(i32::try_from(prepared.completeness.counts.missing_knowledge_files).unwrap_or(i32::MAX))
-            .bind(i32::try_from(prepared.completeness.counts.unknown_variants).unwrap_or(i32::MAX))
-            .bind(&warnings).execute(&mut *tx).await?;
-        sqlx::query("update claude_archive.exports set detected_schema=$2,parser_version=$3 where export_id=$1")
-            .bind(prepared.plan.export_id).bind(prepared.detected.identifier()).bind(prepared.plan.target.version()).execute(&mut *tx).await?;
-        sqlx::query("update claude_archive.import_runs set state=$2,warnings=$3,finished_at=now() where run_id=$1")
-            .bind(run_id).bind(terminal_state).bind(warnings).execute(&mut *tx).await?;
+        record_evidence(&mut tx, prepared.record.export_id, &prepared.evidence_ref).await?;
+        let mut released = std::collections::BTreeSet::new();
+        let repeated = persist_initial_projection(
+            &mut tx,
+            &prepared.record,
+            &prepared.knowledge_outcomes,
+            &mut released,
+        )
+        .await?;
+        persist_artifacts(
+            &mut tx,
+            &prepared.record,
+            &prepared.artifacts,
+            &repeated,
+            &mut released,
+        )
+        .await?;
+        let view = record_outcome(
+            &mut tx,
+            (run_id, prepared.record.export_id),
+            (prepared.detected.identifier(), prepared.target.version()),
+            &prepared.completeness,
+            &[],
+        )
+        .await?;
         let omitted = ImportProjection {
             users: &self.platform_users,
-            account_id: prepared.plan.tenant_id,
-            export_id: prepared.plan.export_id,
+            account_id: prepared.record.account_id,
+            export_id: prepared.record.export_id,
             archive_id,
-            raw: &prepared.plan.raw,
-            parser: &prepared.plan.target,
-            report: ReportView {
-                status: status.to_owned(),
-                counts,
-                warnings: prepared
-                    .completeness
-                    .warnings
-                    .iter()
-                    .map(|warning| warning.code.clone())
-                    .collect(),
-            },
+            raw: &prepared.raw,
+            parser: &prepared.target,
+            report: view,
             head_always: true,
             max_event_bytes: self.max_event_bytes,
         }
@@ -401,7 +385,7 @@ impl InitialImportWorker {
             .commit_or_stop(
                 tx,
                 run_id,
-                (prepared.plan.tenant_id, archive_id),
+                (prepared.record.account_id, archive_id),
                 summary.with_omitted(omitted),
             )
             .await?
@@ -412,9 +396,11 @@ impl InitialImportWorker {
                     .map(|blob| blob.digest_hex.clone())
                     .collect();
             stored.insert(prepared.evidence_ref.digest_hex.clone());
-            self.discard(stored).await?;
+            self.discard(stored).await
+        } else {
+            crate::blob_protocol::erase_released(&self.pool, &self.blobs, released).await;
+            Ok(())
         }
-        Ok(())
     }
 }
 
@@ -462,6 +448,20 @@ impl InitialImportWorker {
         tracing::info!("a cancelled import was stopped");
         Ok(())
     }
+}
+
+/// Records the document that a whole-document parser read.
+async fn record_evidence(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    export_id: Uuid,
+    evidence: &BlobRef,
+) -> Result<(), ReparseError> {
+    sqlx::query("insert into claude_archive.extracted_artifacts (extracted_artifact_id,export_id,artifact_index,artifact_kind,blob_ref,content_hash,byte_size) values ($1,$2,0,'entry',$3,$4,$5) on conflict (export_id,artifact_index) do nothing")
+        .bind(Uuid::now_v7()).bind(export_id).bind(format!("sha256/{}", evidence.digest_hex))
+        .bind(decode_hex(&evidence.digest_hex).ok_or(ReparseError::Conflict)?)
+        .bind(i64::try_from(evidence.length_bytes).map_err(|_| ReparseError::Conflict)?)
+        .execute(&mut **tx).await?;
+    Ok(())
 }
 
 /// Which half of an import failed. A failure to persist is always worth another attempt.

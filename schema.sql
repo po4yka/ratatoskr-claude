@@ -666,13 +666,18 @@ create table claude_archive.entity_versions (
     entity_id      uuid        not null,
     content_digest text        not null,
     snapshot       jsonb       not null,
+    blob_refs      text[]      not null default '{}',
     recorded_at    timestamptz not null default now(),
     constraint entity_versions_pkey primary key (entity_kind, entity_id, content_digest),
     constraint entity_versions_kind_check check (entity_kind in ('project', 'conversation', 'artifact'))
 );
 
+create index entity_versions_blob_refs_idx on claude_archive.entity_versions using gin (blob_refs);
+
 comment on table claude_archive.entity_versions is
     'One snapshot per distinct version of a project, conversation or Artifact while some export names it.';
+comment on column claude_archive.entity_versions.blob_refs is
+    'The blobs that the snapshot names: the texts of the versions of an Artifact. A row names them, so they stay.';
 
 create table claude_archive.extracted_artifacts (
     extracted_artifact_id uuid        primary key,
@@ -724,6 +729,8 @@ comment on table claude_archive.portable_exports is
 create table claude_archive.privacy_deletion_requests (
     request_id        uuid        primary key,
     tenant_ref        text        not null,
+    -- The archive account of the scope. No foreign key: the request outlives the account.
+    account_id        uuid        not null,
     request_key       text        not null,
     scope_kind        text        not null,
     scope_id          uuid,

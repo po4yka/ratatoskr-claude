@@ -25,19 +25,37 @@ pub(crate) const PROJECT: &str = "project";
 pub(crate) const CONVERSATION: &str = "conversation";
 pub(crate) const ARTIFACT: &str = "artifact";
 
-/// What one export presented of an Artifact: the names on its row and its versions in order. The
-/// contents of a version stay in `artifact_versions`.
+/// What one export presented of an Artifact: the names on its row and its versions in order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ArtifactVersions {
     pub(crate) title: Option<String>,
     pub(crate) artifact_type: Option<String>,
     pub(crate) language: Option<String>,
-    pub(crate) versions: Vec<String>,
+    pub(crate) versions: Vec<ArtifactVersionContent>,
     pub(crate) parser_name: String,
     pub(crate) parser_version: String,
 }
 
+/// One version of an Artifact as an export presented it. Its text is the blob.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ArtifactVersionContent {
+    pub(crate) external_id: String,
+    pub(crate) previous_external_id: Option<String>,
+    pub(crate) media_type: String,
+    pub(crate) blob_ref: Option<String>,
+    pub(crate) byte_size: Option<i64>,
+    pub(crate) raw: serde_json::Value,
+}
+
 impl ArtifactVersions {
+    /// The blobs that the versions name.
+    pub(crate) fn blob_refs(&self) -> Vec<&str> {
+        self.versions
+            .iter()
+            .filter_map(|version| version.blob_ref.as_deref())
+            .collect()
+    }
+
     /// The digest of the names and versions, which excludes the parser stamp.
     pub(crate) fn digest(&self) -> String {
         let content =
@@ -207,20 +225,24 @@ pub(crate) async fn standing(
 }
 
 /// Records that `export_id` observed the record and which version of it the export presented,
-/// keeps the snapshot of that version, which is JSON text, and drops the versions no export names any longer.
+/// keeps the snapshot of that version, which is JSON text, and drops the versions no export names
+/// any longer. The time of the observation becomes that of this transaction, by which a reparse
+/// tells what it read.
+///
+/// `blob_refs` are the blobs that the snapshot names. Returns those of the dropped versions.
 pub(crate) async fn present(
     tx: &mut Tx<'_>,
     export_id: Uuid,
     kind: &str,
     entity_id: Uuid,
-    digest: &str,
-    snapshot: String,
-) -> Result<(), sqlx::Error> {
+    (digest, snapshot): (&str, String),
+    blob_refs: &[&str],
+) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query(
         "insert into claude_archive.export_observations
          (export_id, subject_kind, subject_id, content_digest) values ($1, $2, $3, $4)
          on conflict (export_id, subject_kind, subject_id)
-         do update set content_digest = excluded.content_digest",
+         do update set content_digest = excluded.content_digest, observed_at = now()",
     )
     .bind(export_id)
     .bind(kind)
@@ -230,31 +252,35 @@ pub(crate) async fn present(
     .await?;
     sqlx::query(
         "insert into claude_archive.entity_versions
-         (entity_kind, entity_id, content_digest, snapshot) values ($1, $2, $3, $4::jsonb)
+         (entity_kind, entity_id, content_digest, snapshot, blob_refs)
+         values ($1, $2, $3, $4::jsonb, $5)
          on conflict do nothing",
     )
     .bind(kind)
     .bind(entity_id)
     .bind(digest)
     .bind(snapshot)
+    .bind(blob_refs)
     .execute(&mut **tx)
     .await?;
     prune(tx, kind, entity_id).await
 }
 
 /// Drops the versions of one record that no export names. The export no longer presents its
-/// earlier version, and a version nobody presents is not evidence of anything.
-pub(crate) async fn prune(tx: &mut Tx<'_>, kind: &str, entity_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(
+/// earlier version, and a version nobody presents is not evidence of anything. Returns the blobs
+/// that they named.
+async fn prune(tx: &mut Tx<'_>, kind: &str, entity_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    let dropped: Vec<Vec<String>> = sqlx::query_scalar(
         "delete from claude_archive.entity_versions v
          where v.entity_kind = $1 and v.entity_id = $2
            and not exists (select 1 from claude_archive.export_observations o
                            where o.subject_kind = v.entity_kind and o.subject_id = v.entity_id
-                             and o.content_digest = v.content_digest)",
+                             and o.content_digest = v.content_digest)
+         returning v.blob_refs",
     )
     .bind(kind)
     .bind(entity_id)
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    Ok(())
+    Ok(dropped.into_iter().flatten().collect())
 }

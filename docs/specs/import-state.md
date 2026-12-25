@@ -77,7 +77,12 @@ that a [privacy deletion](privacy-deletion.md) leaves.
   the latest version stays the latest.
 - Equal content from another archive changes nothing: no part row, no revision and no fact. A revision is written when
   the current content changes, or for history that no archive had shown.
-- A version of an Artifact is written once. Another text under the id of a stored version is not taken over.
+- A version of an Artifact follows the current content too. Another text under the id of a stored version replaces the
+  text, the type and the raw record; content without the bytes of a version keeps the stored text. History replaces
+  only a version that no other archive has, and an equal text keeps its row.
+- A blob that a replaced document or version named is erased after the commit. It stays while another row, or the
+  snapshot of a version that an archive presented, names it. When the erasure fails, the import stands, the service logs
+  `blob_kept`, and the blob stays without a row.
 - Knowledge gets a fact only when the current record changed. A record that became history alone causes none. When the
   older archive adds a message, the conversation is announced again with its current title and that message.
 - The operation ends with the result of its import in every case.

@@ -1,39 +1,63 @@
-//! Durable privacy-deletion inventory persistence.
+//! The durable form of a deletion request and of its inventory.
 
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-use super::DeletionInventory;
+use super::{DeletionAction, DeletionInventoryItem, DeletionItemKind, DeletionScope};
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the persisted scope stays explicit"
-)]
-pub(super) async fn persist_scoped_inventory(
+/// What a caller asks to delete, and the identities of the request.
+pub(super) struct NewRequest<'a> {
+    pub(super) tenant_ref: &'a str,
+    pub(super) account_id: Uuid,
+    pub(super) request_id: Uuid,
+    pub(super) request_key: &'a str,
+    pub(super) correlation_id: &'a str,
+    pub(super) scope: DeletionScope,
+}
+
+/// Reads a scope back from its two columns.
+pub(super) fn scope_of(kind: &str, id: Option<Uuid>) -> Option<DeletionScope> {
+    match (kind, id) {
+        ("tenant", None) => Some(DeletionScope::Tenant),
+        ("raw_export", Some(id)) => Some(DeletionScope::RawExport(id)),
+        ("conversation", Some(id)) => Some(DeletionScope::Conversation(id)),
+        _ => None,
+    }
+}
+
+pub(super) async fn insert_request(
     transaction: &mut Transaction<'_, Postgres>,
-    tenant_ref: &str,
-    request_id: Uuid,
-    request_key: &str,
-    correlation_id: &str,
-    scope_kind: &str,
-    scope_id: Option<Uuid>,
-    inventory: &DeletionInventory,
+    request: &NewRequest<'_>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "insert into claude_archive.privacy_deletion_requests
-         (request_id, tenant_ref, request_key, scope_kind, scope_id, state, correlation_id)
-         values ($1, $2, $3, $4, $5, 'planned', $6)",
+         (request_id, tenant_ref, account_id, request_key, scope_kind, scope_id, state,
+          correlation_id)
+         values ($1, $2, $3, $4, $5, $6, 'planned', $7)",
     )
-    .bind(request_id)
-    .bind(tenant_ref)
-    .bind(request_key)
-    .bind(scope_kind)
-    .bind(scope_id)
-    .bind(correlation_id)
+    .bind(request.request_id)
+    .bind(request.tenant_ref)
+    .bind(request.account_id)
+    .bind(request.request_key)
+    .bind(request.scope.kind())
+    .bind(request.scope.id())
+    .bind(request.correlation_id)
     .execute(&mut **transaction)
     .await?;
+    Ok(())
+}
 
-    for (index, item) in inventory.items.iter().enumerate() {
+/// Makes `items` the inventory of a request that is still planned.
+pub(super) async fn renew_inventory(
+    transaction: &mut Transaction<'_, Postgres>,
+    request_id: Uuid,
+    items: &[DeletionInventoryItem],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("delete from claude_archive.privacy_deletion_items where request_id = $1")
+        .bind(request_id)
+        .execute(&mut **transaction)
+        .await?;
+    for (index, item) in items.iter().enumerate() {
         sqlx::query(
             "insert into claude_archive.privacy_deletion_items
              (request_id, item_index, item_kind, subject_id, action, blob_ref)
@@ -49,4 +73,30 @@ pub(super) async fn persist_scoped_inventory(
         .await?;
     }
     Ok(())
+}
+
+/// The stored inventory of a request, or nothing when this build cannot read an item.
+pub(super) async fn load_request_inventory(
+    transaction: &mut Transaction<'_, Postgres>,
+    request_id: Uuid,
+) -> Result<Option<Vec<DeletionInventoryItem>>, sqlx::Error> {
+    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "select item_kind, subject_id, action, blob_ref
+         from claude_archive.privacy_deletion_items
+         where request_id = $1 order by item_index",
+    )
+    .bind(request_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(kind, subject_id, action, blob_ref)| {
+            Some(DeletionInventoryItem {
+                kind: DeletionItemKind::parse(&kind)?,
+                subject_id,
+                action: DeletionAction::parse(&action)?,
+                blob_ref,
+            })
+        })
+        .collect())
 }

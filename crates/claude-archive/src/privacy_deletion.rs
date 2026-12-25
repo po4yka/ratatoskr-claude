@@ -14,8 +14,6 @@ mod restore;
 mod rows;
 mod tombstones;
 
-use persistence::persist_scoped_inventory;
-
 /// Authenticated tenant request to inventory all account-owned evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TenantDeletionPlanRequest {
@@ -63,6 +61,31 @@ pub struct ConversationDeletionPlanRequest {
     pub correlation_id: String,
     /// Internal conversation identity requested for deletion.
     pub conversation_id: Uuid,
+}
+
+/// What one request deletes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeletionScope {
+    Tenant,
+    RawExport(Uuid),
+    Conversation(Uuid),
+}
+
+impl DeletionScope {
+    const fn kind(self) -> &'static str {
+        match self {
+            Self::Tenant => "tenant",
+            Self::RawExport(_) => "raw_export",
+            Self::Conversation(_) => "conversation",
+        }
+    }
+
+    const fn id(self) -> Option<Uuid> {
+        match self {
+            Self::Tenant => None,
+            Self::RawExport(id) | Self::Conversation(id) => Some(id),
+        }
+    }
 }
 
 /// Closed deletion-inventory category vocabulary.
@@ -210,6 +233,9 @@ pub enum PrivacyDeletionExecutionError {
     /// The requested durable deletion operation does not exist.
     #[error("privacy deletion operation was not found")]
     NotFound,
+    /// The archive changed since the inventory was planned. Nothing was removed.
+    #[error("privacy deletion inventory no longer matches the archive")]
+    PlanOutdated,
     /// A deterministic test fault interrupted finalization.
     #[error("privacy deletion finalization fault injected")]
     Injected(FinalizationFault),

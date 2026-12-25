@@ -7,21 +7,23 @@
     reason = "integration-test scaffolding: a failed setup step must fail the test loudly"
 )]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::claude_export::{archive, bytes, conversation, message, text};
 use crate::synthetic_import::{account, limits, receive_for, worker};
 use ratatoskr_claude_archive::blob_store::scratch::{remove, temp_root};
 use ratatoskr_claude_archive::privacy_deletion::{
-    PrivacyDeletionExecutor, PrivacyDeletionPlanner, RawExportDeletionPlanRequest,
-    ResolvedDeletionBlob,
+    DeletionCompletionReport, DeletionInventory, PrivacyDeletionError,
+    PrivacyDeletionExecutionError, PrivacyDeletionExecutor, PrivacyDeletionPlanner,
+    RawExportDeletionPlanRequest, ResolvedDeletionBlob,
 };
 use ratatoskr_claude_archive::reparse::ReparseEngine;
 use ratatoskr_claude_archive::test_support::{TestDatabase, sha256_hex};
 use ratatoskr_claude_archive::{
-    AcquisitionMode, BlobStore, ContentPart, Conversation, Message, ParsedExport, ParserCapability,
-    ParserDescriptor, ParserExecutionError, ParserExecutionInput, ParserExecutor, ParserIdentity,
-    ParserRegistry, ParserStamp, PlatformUsers,
+    AcquisitionMode, BlobStore, ContentPart, Conversation, DetectedSchema, MediaType, Message,
+    ParsedExport, ParserCapability, ParserDescriptor, ParserExecutionError, ParserExecutionInput,
+    ParserExecutor, ParserIdentity, ParserRegistry, ParserStamp, PlatformUsers, ReparseReport,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -131,6 +133,18 @@ impl Setup {
 
     pub(crate) async fn plan(&self, archive: &[u8]) -> Uuid {
         let request = Uuid::now_v7();
+        self.plan_as(request, self.export_of(archive).await.0)
+            .await
+            .expect("the deletion is planned");
+        request
+    }
+
+    /// Plans the deletion of an export, or plans it again when `request` is known.
+    pub(crate) async fn plan_as(
+        &self,
+        request: Uuid,
+        export_id: Uuid,
+    ) -> Result<DeletionInventory, PrivacyDeletionError> {
         PrivacyDeletionPlanner::new(self.db.database.pool().clone())
             .plan_raw_export(&RawExportDeletionPlanRequest {
                 tenant_ref: self.account.to_string(),
@@ -138,14 +152,21 @@ impl Setup {
                 request_id: request,
                 request_key: format!("newer-{request}"),
                 correlation_id: format!("privacy-delete:{request}"),
-                export_id: self.export_of(archive).await.0,
+                export_id,
             })
             .await
-            .expect("the deletion is planned");
-        request
     }
 
     pub(crate) async fn execute(&self, request: Uuid) {
+        self.try_execute(request)
+            .await
+            .expect("the deletion completes");
+    }
+
+    pub(crate) async fn try_execute(
+        &self,
+        request: Uuid,
+    ) -> Result<DeletionCompletionReport, PrivacyDeletionExecutionError> {
         let keys: Vec<String> = sqlx::query_scalar(
             "select distinct blob_ref from claude_archive.privacy_deletion_items
              where request_id = $1 and action = 'erase_blob' and blob_ref is not null",
@@ -156,18 +177,14 @@ impl Setup {
         .expect("the erase items are readable");
         let resolved: Vec<ResolvedDeletionBlob> = keys
             .into_iter()
-            .map(|key| ResolvedDeletionBlob {
-                reference: self
-                    .store
-                    .locate(key.trim_start_matches("sha256/"))
-                    .expect("the blob is stored"),
-                key,
+            .filter_map(|key| {
+                let reference = self.store.locate(key.trim_start_matches("sha256/")).ok()?;
+                Some(ResolvedDeletionBlob { key, reference })
             })
             .collect();
         PrivacyDeletionExecutor::new(self.db.database.pool().clone())
             .finalize_with_blob_store(request, &self.store, &resolved, None)
             .await
-            .expect("the deletion completes");
     }
 
     /// Reads the conversations of `archive` again with a newer parser, which marks each title.
@@ -219,6 +236,76 @@ impl Setup {
             .await
             .expect("the archive can be read again");
         engine.apply(&plan).await.expect("the reparse is applied");
+    }
+
+    /// Makes the archive that was imported as `read` one that holds `raw`: an older parser read it
+    /// wrongly. Everything else that the import wrote stays as it is.
+    pub(crate) async fn misread(&self, read: &[u8], raw: &[u8]) {
+        let blob = self
+            .store
+            .store(
+                MediaType::parse("application/zip").expect("the media type is valid"),
+                raw,
+            )
+            .expect("the raw archive is stored");
+        sqlx::query(
+            "update claude_archive.exports
+             set archive_hash = decode($2, 'hex'), blob_ref = 'sha256/' || $2, byte_size = $3,
+                 parser_version = '2026-01-01'
+             where export_id = $1",
+        )
+        .bind(self.export_of(read).await.0)
+        .bind(&blob.digest_hex)
+        .bind(i64::try_from(blob.length_bytes).expect("the size fits"))
+        .execute(self.db.database.pool())
+        .await
+        .expect("the export names the raw archive");
+    }
+
+    /// The engine of the service, whose parser is newer than the one that read `misread` archives.
+    pub(crate) fn engine(&self) -> (ReparseEngine, ParserIdentity) {
+        let registry = ParserRegistry::runtime().expect("the runtime registry is valid");
+        let detected =
+            DetectedSchema::new(AcquisitionMode::ConsumerExport, "claude-consumer-export");
+        let target = registry
+            .compatible_versions(&detected, &[])
+            .pop()
+            .expect("the service has a parser");
+        let engine = ReparseEngine::new(
+            self.db.database.pool().clone(),
+            self.store.clone(),
+            Arc::new(registry),
+            limits(),
+            self.users.clone(),
+        );
+        (engine, target)
+    }
+
+    /// Reads `raw` again with the parser of the service.
+    pub(crate) async fn read_again(&self, raw: &[u8]) -> ReparseReport {
+        let (engine, target) = self.engine();
+        let plan = engine
+            .plan(self.account, self.export_of(raw).await.1, target)
+            .await
+            .expect("the archive can be read again");
+        engine.apply(&plan).await.expect("the reparse is applied")
+    }
+
+    /// The digests of the stored blobs.
+    pub(crate) fn blobs(&self) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        for folder in std::fs::read_dir(self.root.join("sha256")).expect("the store is readable") {
+            let folder = folder.expect("the folder is readable");
+            for blob in std::fs::read_dir(folder.path()).expect("the folder is readable") {
+                let blob = blob.expect("the entry is readable");
+                found.insert(format!(
+                    "{}{}",
+                    folder.file_name().to_string_lossy(),
+                    blob.file_name().to_string_lossy()
+                ));
+            }
+        }
+        found
     }
 
     pub(crate) async fn finish(self) {

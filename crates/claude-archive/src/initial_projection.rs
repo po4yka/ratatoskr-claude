@@ -1,12 +1,16 @@
 //! The projection of the first import of an export: projects, their knowledge sources and the
 //! conversation graph, written inside the import transaction.
 
+use std::collections::BTreeSet;
+
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::blob_protocol::release;
 use crate::entity_versions::{self, ProjectVersion, Standing};
+use crate::initial_import::ExportRecord;
 use crate::provider_time::provider_instant_text;
-use crate::reparse::{ReparseError, ReparsePlan, apply_conversations, decode_hex};
+use crate::reparse::{ReparseError, apply_conversations, decode_hex};
 use crate::{KnowledgeFileAvailability, ProjectKnowledgeFile, ProjectKnowledgeIngestResult};
 
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -66,19 +70,22 @@ impl SourceBlob {
     }
 }
 
-/// Writes the projects, the knowledge sources and the conversations of the export being imported.
+/// Writes the projects, the knowledge sources and the conversations of `record`. The blobs that a
+/// source names no longer go to `released`. Returns the conversations of which the same export
+/// already brought later content.
 ///
 /// `outcomes` holds one ingest outcome per parsed knowledge file, in file order.
 pub(crate) async fn persist_initial_projection(
     tx: &mut Tx<'_>,
-    plan: &ReparsePlan,
+    record: &ExportRecord,
     outcomes: &[ProjectKnowledgeIngestResult],
-) -> Result<(), ReparseError> {
-    if outcomes.len() != plan.parsed.project_knowledge_files.len() {
+    released: &mut BTreeSet<String>,
+) -> Result<Vec<String>, ReparseError> {
+    if outcomes.len() != record.parsed.project_knowledge_files.len() {
         return Err(ReparseError::Conflict);
     }
-    for project in &plan.parsed.projects {
-        let instructions = plan
+    for project in &record.parsed.projects {
+        let instructions = record
             .parsed
             .project_instructions
             .iter()
@@ -95,7 +102,7 @@ pub(crate) async fn persist_initial_projection(
         let digest = version.digest();
         let standing = entity_versions::standing(
             tx,
-            (plan.tenant_id, plan.export_id),
+            (record.account_id, record.export_id),
             (entity_versions::PROJECT, &project.external_id),
             project.updated_at.as_deref(),
             &project.parser,
@@ -103,8 +110,8 @@ pub(crate) async fn persist_initial_projection(
         .await?;
         let project_id: Uuid = match standing {
             Standing::Past(id) | Standing::Repeated(id) => id,
-            Standing::Current => sqlx::query_scalar("insert into claude_archive.projects (project_id,account_id,external_project_id,title,description,instructions,parser_name,parser_version,upstream_state,content_digest,provider_updated_at) values ($1,$2,$3,$4,$5,$6,$7,$8,'present',$9,$10::timestamptz) on conflict (account_id,external_project_id) do update set title=excluded.title,description=excluded.description,instructions=excluded.instructions,parser_name=excluded.parser_name,parser_version=excluded.parser_version,content_digest=excluded.content_digest,provider_updated_at=excluded.provider_updated_at,updated_at=now() returning project_id")
-            .bind(Uuid::now_v7()).bind(plan.tenant_id).bind(&project.external_id).bind(&project.name)
+            Standing::Current => sqlx::query_scalar("insert into claude_archive.projects (project_id,account_id,external_project_id,title,description,instructions,parser_name,parser_version,upstream_state,content_digest,provider_updated_at) values ($1,$2,$3,$4,$5,$6,$7,$8,'present',$9,$10::timestamptz) on conflict (account_id,external_project_id) do update set title=excluded.title,description=excluded.description,instructions=excluded.instructions,parser_name=case when claude_archive.projects.content_digest is distinct from excluded.content_digest then excluded.parser_name else claude_archive.projects.parser_name end,parser_version=case when claude_archive.projects.content_digest is distinct from excluded.content_digest then excluded.parser_version else claude_archive.projects.parser_version end,updated_at=case when claude_archive.projects.content_digest is distinct from excluded.content_digest then now() else claude_archive.projects.updated_at end,content_digest=excluded.content_digest,provider_updated_at=excluded.provider_updated_at returning project_id")
+            .bind(Uuid::now_v7()).bind(record.account_id).bind(&project.external_id).bind(&project.name)
             .bind(&project.description).bind(instructions)
             .bind(&project.parser.parser_identifier).bind(&project.parser.parser_version).bind(&digest)
             .bind(provider_instant_text(project.updated_at.as_deref()))
@@ -113,23 +120,25 @@ pub(crate) async fn persist_initial_projection(
         if !matches!(standing, Standing::Repeated(_)) {
             entity_versions::present(
                 tx,
-                plan.export_id,
+                record.export_id,
                 entity_versions::PROJECT,
                 project_id,
-                &digest,
-                serde_json::to_string(&version)?,
+                (&digest, serde_json::to_string(&version)?),
+                &[],
             )
             .await?;
         }
         let current = standing == Standing::Current;
-        let files = plan
+        let files = record
             .parsed
             .project_knowledge_files
             .iter()
             .zip(outcomes)
             .filter(|(file, _)| file.project_external_id == project.external_id);
         for (file, outcome) in files {
-            persist_source(tx, plan.export_id, (project_id, current), file, outcome).await?;
+            let old =
+                persist_source(tx, record.export_id, (project_id, current), file, outcome).await?;
+            release(released, old.as_deref());
         }
         refresh_backup_status(tx, project_id).await?;
         // The conversations of this project may have come in an earlier file or part.
@@ -137,14 +146,13 @@ pub(crate) async fn persist_initial_projection(
             "update claude_archive.conversations set project_id = $3
              where account_id = $1 and external_project_id = $2 and project_id is null",
         )
-        .bind(plan.tenant_id)
+        .bind(record.account_id)
         .bind(&project.external_id)
         .bind(project_id)
         .execute(&mut **tx)
         .await?;
     }
-    apply_conversations(tx, plan).await?;
-    Ok(())
+    apply_conversations(tx, record).await
 }
 
 /// Upserts one source row and records the importing export as having observed it.
@@ -152,24 +160,29 @@ pub(crate) async fn persist_initial_projection(
 /// A later export that supplies the bytes upgrades a source an earlier export only referenced; an
 /// export that only references the file leaves better evidence alone. When the project is not the
 /// `current` one, a source that is already there keeps its name, and bytes it already has.
+/// Returns the blob that the row named before and no longer names.
 async fn persist_source(
     tx: &mut Tx<'_>,
     export_id: Uuid,
     (project_id, current): (Uuid, bool),
     file: &ProjectKnowledgeFile,
     outcome: &ProjectKnowledgeIngestResult,
-) -> Result<(), ReparseError> {
+) -> Result<Option<String>, ReparseError> {
     let incoming = SourceBlob::of(file, outcome)?;
-    let existing: Option<(bool, bool)> = sqlx::query_as(
-        "select locally_backed_up, blob_ref is not null from claude_archive.project_sources
+    let existing: Option<(bool, Option<String>)> = sqlx::query_as(
+        "select locally_backed_up, blob_ref from claude_archive.project_sources
          where project_id = $1 and external_source_id = $2",
     )
     .bind(project_id)
     .bind(&file.external_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let upgrades = existing.is_none_or(|(backed_up, has_blob)| {
-        let held = if backed_up { 2 } else { u8::from(has_blob) };
+    let upgrades = existing.as_ref().is_none_or(|(backed_up, blob)| {
+        let held = if *backed_up {
+            2
+        } else {
+            u8::from(blob.is_some())
+        };
         incoming.rank() > held || (current && incoming.rank() == held)
     });
     let source_id: Uuid = sqlx::query_scalar(
@@ -208,13 +221,16 @@ async fn persist_source(
     .await?;
     sqlx::query(
         "insert into claude_archive.export_observations (export_id, subject_kind, subject_id)
-         values ($1, 'project_source', $2) on conflict do nothing",
+         values ($1, 'project_source', $2)
+         on conflict (export_id, subject_kind, subject_id) do update set observed_at = now()",
     )
     .bind(export_id)
     .bind(source_id)
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    Ok(existing
+        .and_then(|(_, blob)| blob)
+        .filter(|blob| upgrades && Some(blob) != incoming.blob_ref.as_ref()))
 }
 
 /// `locally_backed_up` exactly when the project has at least one source and all are verified

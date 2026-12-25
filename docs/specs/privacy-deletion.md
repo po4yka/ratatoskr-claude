@@ -28,7 +28,19 @@ No scope removes another tenant's rows, or a blob that retained evidence still r
   contains it.
 - An item holds a category, an opaque identity and an action. It never holds message text, a title, a filename,
   a raw payload, an organization name, an email or an external account reference.
+- The inventory also erases the texts of Artifact versions that only the removed exports presented.
 - Each category total equals its number of items, and no row or blob of the scope is missing from the list.
+
+## A plan that no longer matches
+
+- The row transaction makes the inventory again under the locks of the tenant and the account, before it changes a row.
+  When a record would now be removed instead of kept, or kept instead of removed, or a record or a blob to erase is
+  missing from the plan, `execute` fails with `plan_outdated` and nothing is removed. An import, another deletion or
+  a new run between plan and execute can cause it. Outbox, inbox and analysis rows do not count: they are read again.
+- `plan` with the same request key and scope makes the inventory of a `planned` request again, under the same request
+  id. The inventory is empty when the target is gone, and executing it completes the request. A request that is
+  `purging` or `completed` keeps its inventory. The same key with another scope, target or account is a `conflict`.
+- An unfinished request blocks a reparse of the account, so an outdated one is planned again and executed.
 
 ## Order of work
 
@@ -85,15 +97,13 @@ Several exports share one row per project, conversation and Artifact, so a delet
 text in a row it keeps.
 
 - Each export records the digest of every project and conversation version it presented, and of the title, type,
-  language and version list of every Artifact. `entity_versions` keeps one snapshot per distinct version while an
+  language and versions of every Artifact with their texts. `entity_versions` keeps one snapshot per distinct version while an
   export names it. A tenant deletion leaves none.
 - Every kept project whose current digest no retained export presented takes the retained version that
   the provider changed last ([which content is current](import-state.md#which-content-is-current)). A kept
   conversation or Artifact is written again from the retained versions, in the order the exports arrived and with the
-  rules of an import, when that is the case and also when a deleted export observed it. The titles, messages, parts and
-  version order are then those of an import of the retained exports alone.
-- One gap is open: a version of an Artifact is written once, so when a deleted export brought it first, its stored
-  text and raw record stay as that export wrote them, also when a retained export has another text under the same id.
+  rules of an import, when that is the case and also when a deleted export observed it. The titles, messages, parts,
+  versions, their texts and their order are then those of an import of the retained exports alone.
 - The remaining facts of a deleted archive are removed from the outbox under retained subjects too.
 - Knowledge drops everything announced under a tombstoned archive. Each surviving project, conversation and
   Artifact whose latest fact names a deleted archive is therefore announced again as `updated`, in the same
@@ -107,6 +117,8 @@ Tests: `crates/claude-archive/tests/privacy_deletion.rs`,
 `crates/claude-archive/tests/privacy_deletion_owner.rs`,
 `crates/claude-archive/tests/privacy_deletion_survivors.rs`,
 `crates/claude-archive/tests/privacy_deletion_survivor_content.rs`,
+`crates/claude-archive/tests/privacy_deletion_outdated.rs`,
+`crates/claude-archive/tests/artifact_text.rs`,
 `crates/claude-archive/tests/message_text.rs`,
 `crates/claude-archive/tests/privacy_deletion_restore_scope.rs`,
 `crates/claude-archive/tests/announced_subjects.rs`,

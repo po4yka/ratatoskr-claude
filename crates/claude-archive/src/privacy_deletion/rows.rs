@@ -7,8 +7,12 @@
 //! carry the blob references the byte phase still has to erase. At no commit point does a
 //! surviving row reference a missing blob, and every blob not yet erased is named by an item.
 
+use std::collections::BTreeSet;
+
 use ratatoskr_identifiers::WireTimestamp;
 
+use super::persistence::{load_request_inventory, scope_of};
+use super::planning::enumerate_scope;
 use super::*;
 use crate::announced_subjects;
 use crate::stream_erasure::{ErasureRequest, drop_published_fact_rows};
@@ -100,17 +104,17 @@ impl PrivacyDeletionExecutor {
         fault: Option<FinalizationFault>,
     ) -> Result<(), PrivacyDeletionExecutionError> {
         let mut transaction = self.pool.begin().await?;
+        let account_id = lock_owner(&mut transaction, request_id).await?;
         let request = load_request(&mut transaction, request_id).await?;
-        lock_tenant(&mut transaction, &request.tenant_ref).await?;
         if request.state != "planned" {
             transaction.commit().await?;
             return Ok(());
         }
-        // Imports lock by archive account, so a deletion of that account's rows excludes them too.
-        let accounts = tenant_account_ids(&mut transaction, request_id).await?;
-        for account_id in &accounts {
-            lock_tenant(&mut transaction, &account_id.to_string()).await?;
+        if !is_plan_valid(&mut transaction, request_id, account_id).await? {
+            transaction.rollback().await?;
+            return Err(PrivacyDeletionExecutionError::PlanOutdated);
         }
+        let accounts = [account_id];
 
         // Read before the observations go: a subject is tombstoned under the archive that saw it.
         let super::tombstones::Tombstones { subjects, archives } =
@@ -202,31 +206,81 @@ impl PrivacyDeletionExecutor {
     }
 }
 
-async fn tenant_account_ids(
+/// Takes the locks of the tenant and of the account of a request, and returns the account. Imports
+/// lock by account. The locks come before the row of the request, as in the planner.
+async fn lock_owner(
     transaction: &mut Transaction<'_, Postgres>,
     request_id: Uuid,
-) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(
-        "select distinct account_id from (
-             select e.account_ref as account_id from claude_archive.exports e
-             join claude_archive.privacy_deletion_items i
-               on i.subject_id = e.export_id::text and i.item_kind = 'raw_archive'
-             where i.request_id = $1 and e.account_ref is not null
-             union
-             select p.account_id from claude_archive.projects p
-             join claude_archive.privacy_deletion_items i
-               on i.subject_id = p.project_id::text and i.item_kind = 'project'
-             where i.request_id = $1
-             union
-             select c.account_id from claude_archive.conversations c
-             join claude_archive.privacy_deletion_items i
-               on i.subject_id = c.conversation_id::text and i.item_kind = 'conversation'
-             where i.request_id = $1
-         ) owned order by account_id",
+) -> Result<Uuid, PrivacyDeletionExecutionError> {
+    let (tenant_ref, account_id): (String, Uuid) = sqlx::query_as(
+        "select tenant_ref, account_id from claude_archive.privacy_deletion_requests
+         where request_id = $1",
     )
     .bind(request_id)
-    .fetch_all(&mut **transaction)
-    .await
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or(PrivacyDeletionExecutionError::NotFound)?;
+    lock_tenant(transaction, &tenant_ref).await?;
+    lock_tenant(transaction, &account_id.to_string()).await?;
+    Ok(account_id)
+}
+
+/// Whether the stored inventory still removes and keeps the records that a plan made now would, and
+/// erases each blob that it would.
+///
+/// Delivery rows come and go with every fact and are read again by the row phase. A blob that the
+/// inventory erases and that a row names by now is kept by the byte phase.
+async fn is_plan_valid(
+    transaction: &mut Transaction<'_, Postgres>,
+    request_id: Uuid,
+    account_id: Uuid,
+) -> Result<bool, PrivacyDeletionExecutionError> {
+    let (kind, id): (String, Option<Uuid>) = sqlx::query_as(
+        "select scope_kind, scope_id from claude_archive.privacy_deletion_requests
+         where request_id = $1",
+    )
+    .bind(request_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+    let (Some(scope), Some(planned)) = (
+        scope_of(&kind, id),
+        load_request_inventory(transaction, request_id).await?,
+    ) else {
+        return Ok(false);
+    };
+    let now = enumerate_scope(transaction, account_id, scope).await?;
+    Ok(records(&planned) == records(&now) && erased(&now).is_subset(&erased(&planned)))
+}
+
+/// The archive records of an inventory, each with whether the deletion keeps it.
+fn records(items: &[DeletionInventoryItem]) -> BTreeSet<(DeletionItemKind, &str, bool)> {
+    items
+        .iter()
+        .filter(|item| match item.kind {
+            DeletionItemKind::RawArchive | DeletionItemKind::ExtractedArtifact => true,
+            DeletionItemKind::AnalysisLink
+            | DeletionItemKind::Inbox
+            | DeletionItemKind::Outbox
+            | DeletionItemKind::DownstreamTombstone
+            | DeletionItemKind::SharedBlob => false,
+            _ => matches!(
+                item.action,
+                DeletionAction::RemoveRecord | DeletionAction::RetainEvidenced
+            ),
+        })
+        .map(|item| {
+            let kept = item.action == DeletionAction::RetainEvidenced;
+            (item.kind, item.subject_id.as_str(), kept)
+        })
+        .collect()
+}
+
+fn erased(items: &[DeletionInventoryItem]) -> BTreeSet<&str> {
+    items
+        .iter()
+        .filter(|item| item.action == DeletionAction::EraseBlob)
+        .filter_map(|item| item.blob_ref.as_deref())
+        .collect()
 }
 
 /// Tenant-scoped lifecycle rows. They are keyed by a tenant string, which is the Platform user
