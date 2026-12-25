@@ -1,39 +1,27 @@
 //! Puts the records a deletion keeps back to what the retained exports hold (XR-021 CONTRACTS.md
 //! R4-03).
 //!
-//! A project, conversation or Artifact is one shared row that carries the content the provider
-//! changed last, and a conversation keeps messages of older content that the current one does not
-//! hold. Deleting an export must not leave content behind that only this export presented. Each
-//! export names the digest of the version it presented, so the records that the deleted exports
-//! also observed, and every row whose content no retained export presented, are written again from
-//! the versions that the retained exports name.
-//!
-//! The versions are applied in the order in which the exports were received, with the importer's
-//! own rules and functions, so the result equals an import of the retained exports alone. One
-//! thing stays outside: a revision that a retained export has keeps its number.
+//! A project, a document of it, a conversation or an Artifact is one shared row. Deleting an export
+//! must not leave content behind that only this export presented, so the records that the deleted
+//! exports also observed are written again from the versions that the retained exports name
+//! ([`crate::record_restore`]). One thing stays outside: a revision that a retained export has
+//! keeps its number.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeSet;
 
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use super::PrivacyDeletionExecutionError;
-use crate::Conversation;
-use crate::conversation_messages::{persist_messages, record_revision};
-use crate::entity_versions::{
-    ARTIFACT, ArtifactVersionContent, ArtifactVersions, CONVERSATION, PROJECT, ProjectVersion,
-    is_older,
+use crate::entity_versions::{ARTIFACT, CONVERSATION, PROJECT};
+use crate::record_restore::{
+    PastExports, restore_artifact, restore_conversation, restore_project, restore_sources,
 };
-use crate::import_artifacts::{Replace, order_versions, write_names, write_version};
-use crate::provider_time::{provider_instant, provider_instant_text};
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
-/// One version a retained export presented: the export, the digest and the stored snapshot.
-type Held = (Uuid, String, serde_json::Value);
-
-/// Restores every surviving project that keeps content no retained export presented and every
-/// surviving conversation that a deleted export observed or that keeps such content, refreshes
+/// Restores every surviving project, conversation and Artifact that a deleted export observed or
+/// that keeps content no retained export presented, with the documents of the projects, refreshes
 /// the backup status of the projects of `accounts`, and drops the versions that no export names
 /// any longer. It runs in the row-removal transaction, after the scope's rows and observations
 /// are gone and before any survivor fact is built.
@@ -53,25 +41,17 @@ pub(super) async fn restore_retained_versions(
     .bind(request_id)
     .execute(&mut **tx)
     .await?;
-    for id in stale(tx, PROJECT, accounts).await? {
-        let held = retained_versions(tx, PROJECT, id).await?;
-        restore_project(tx, id, &held).await?;
+    for id in kept(tx, request_id, PROJECT, accounts).await? {
+        restore_project(tx, id).await?;
+        // The blobs that a row no longer names are in the inventory of the deletion.
+        restore_sources(tx, id, &mut BTreeSet::new()).await?;
     }
-    let mut conversations = stale(tx, CONVERSATION, accounts).await?;
-    conversations.extend(survivors(tx, request_id, CONVERSATION).await?);
-    conversations.sort_unstable();
-    conversations.dedup();
-    for id in conversations {
-        let held = retained_versions(tx, CONVERSATION, id).await?;
-        restore_conversation(tx, id, &held).await?;
+    for id in kept(tx, request_id, CONVERSATION, accounts).await? {
+        restore_conversation(tx, id).await?;
     }
-    let mut artifacts = stale(tx, ARTIFACT, accounts).await?;
-    artifacts.extend(survivors(tx, request_id, ARTIFACT).await?);
-    artifacts.sort_unstable();
-    artifacts.dedup();
-    let mut standings = HashMap::new();
-    for id in artifacts {
-        restore_artifact(tx, id, &mut standings).await?;
+    let mut past = PastExports::default();
+    for id in kept(tx, request_id, ARTIFACT, accounts).await? {
+        restore_artifact(tx, id, &mut past, &mut BTreeSet::new()).await?;
     }
     sqlx::query(
         "delete from claude_archive.entity_versions v
@@ -83,7 +63,11 @@ pub(super) async fn restore_retained_versions(
                              and c.account_id = any($1))
                 or exists (select 1 from claude_archive.artifacts a
                            where v.entity_kind = 'artifact' and a.artifact_id = v.entity_id
-                             and a.account_id = any($1)))
+                             and a.account_id = any($1))
+                or exists (select 1 from claude_archive.project_sources s
+                           join claude_archive.projects p on p.project_id = s.project_id
+                           where v.entity_kind = 'project_source' and s.source_id = v.entity_id
+                             and p.account_id = any($1)))
            and not exists (select 1 from claude_archive.export_observations o
                            where o.subject_kind = v.entity_kind and o.subject_id = v.entity_id
                              and o.content_digest = v.content_digest)",
@@ -93,6 +77,18 @@ pub(super) async fn restore_retained_versions(
     .await?;
     refresh_backup_status(tx, accounts).await?;
     Ok(())
+}
+
+/// The records of one kind that must be written again: [`survivors`] and [`stale`] ones.
+async fn kept(
+    tx: &mut Tx<'_>,
+    request_id: Uuid,
+    kind: &str,
+    accounts: &[Uuid],
+) -> Result<BTreeSet<Uuid>, sqlx::Error> {
+    let mut ids: BTreeSet<Uuid> = stale(tx, kind, accounts).await?.into_iter().collect();
+    ids.extend(survivors(tx, request_id, kind).await?);
+    Ok(ids)
 }
 
 /// The surviving records of `accounts` whose row holds content that no retained export presented,
@@ -153,292 +149,6 @@ async fn survivors(
     .bind(kind)
     .fetch_all(&mut **tx)
     .await
-}
-
-/// The versions retained exports presented of one record, oldest export first (by `received_at`,
-/// then export id).
-async fn retained_versions(
-    tx: &mut Tx<'_>,
-    kind: &str,
-    id: Uuid,
-) -> Result<Vec<Held>, sqlx::Error> {
-    sqlx::query_as(
-        "select o.export_id, o.content_digest, v.snapshot
-         from claude_archive.export_observations o
-         join claude_archive.exports e on e.export_id = o.export_id
-         join claude_archive.entity_versions v
-           on v.entity_kind = o.subject_kind and v.entity_id = o.subject_id
-          and v.content_digest = o.content_digest
-         where o.subject_kind = $1 and o.subject_id = $2
-         order by e.received_at, e.export_id",
-    )
-    .bind(kind)
-    .bind(id)
-    .fetch_all(&mut **tx)
-    .await
-}
-
-/// A project holds one state, so it takes the retained version the provider changed last.
-async fn restore_project(
-    tx: &mut Tx<'_>,
-    id: Uuid,
-    held: &[Held],
-) -> Result<(), PrivacyDeletionExecutionError> {
-    let mut current: Option<(&str, ProjectVersion)> = None;
-    for (_, digest, snapshot) in held {
-        let version: ProjectVersion = serde_json::from_value(snapshot.clone())?;
-        let past = current.as_ref().is_some_and(|(_, current)| {
-            changed_before(version.updated_at.as_deref(), current.updated_at.as_deref())
-        });
-        if !past {
-            current = Some((digest, version));
-        }
-    }
-    let Some((digest, version)) = current else {
-        return Ok(());
-    };
-    sqlx::query(
-        "update claude_archive.projects
-         set title = $2, description = $3, instructions = $4, parser_name = $5,
-             parser_version = $6, content_digest = $7, updated_at = now(),
-             provider_updated_at = $8::timestamptz
-         where project_id = $1",
-    )
-    .bind(id)
-    .bind(&version.title)
-    .bind(&version.description)
-    .bind(&version.instructions)
-    .bind(&version.parser_name)
-    .bind(&version.parser_version)
-    .bind(digest)
-    .bind(provider_instant_text(version.updated_at.as_deref()))
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-/// Whether the provider wrote `time` before `other`.
-fn changed_before(time: Option<&str>, other: Option<&str>) -> bool {
-    is_older(
-        time.and_then(provider_instant),
-        other.and_then(provider_instant),
-    )
-}
-
-/// Applies the retained versions of a conversation one after the other, as the importer does: the
-/// messages of current content become exactly what it says, and a version that the provider changed
-/// before the current one adds only the messages that are missing.
-async fn restore_conversation(
-    tx: &mut Tx<'_>,
-    id: Uuid,
-    held: &[Held],
-) -> Result<(), PrivacyDeletionExecutionError> {
-    if !held.is_empty() {
-        // Each message gets its place again from the first retained export that has it.
-        sqlx::query(
-            "update claude_archive.messages set source_ordinal = null where conversation_id = $1",
-        )
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
-    }
-    let mut previous: Option<&str> = None;
-    let mut current: Option<(&str, Conversation)> = None;
-    let mut written = HashSet::new();
-    let mut seen = HashSet::new();
-    for (export_id, digest, snapshot) in held {
-        if previous == Some(digest.as_str()) {
-            continue;
-        }
-        previous = Some(digest.as_str());
-        let conversation: Conversation = serde_json::from_value(snapshot.clone())?;
-        let past = current.as_ref().is_some_and(|(_, current)| {
-            changed_before(
-                conversation.updated_at.as_deref(),
-                current.updated_at.as_deref(),
-            )
-        });
-        let none = HashSet::new();
-        let kept = if past { &written } else { &none };
-        persist_messages(tx, *export_id, id, &conversation, kept).await?;
-        let new_version = if past {
-            !seen.contains(digest.as_str())
-        } else {
-            current
-                .as_ref()
-                .is_none_or(|(shown, _)| *shown != digest.as_str())
-        };
-        if new_version && !has_revision(tx, *export_id, id).await? {
-            record_revision(tx, *export_id, id, &conversation).await?;
-        }
-        seen.insert(digest.as_str());
-        written.extend(
-            conversation
-                .messages
-                .iter()
-                .map(|message| message.external_id.clone()),
-        );
-        if !past {
-            current = Some((digest, conversation));
-        }
-    }
-    let Some((digest, newest)) = current else {
-        // No retained export names a stored version, so there is nothing to rebuild from and
-        // the row keeps what it holds.
-        return Ok(());
-    };
-    let created = provider_instant_text(newest.created_at.as_deref());
-    let updated = provider_instant_text(newest.updated_at.as_deref());
-    sqlx::query(
-        "update claude_archive.conversations c
-         set title = $2, provider_created_at = $3::timestamptz, parser_name = $4,
-             parser_version = $5, content_digest = $6, last_seen_at = now(),
-             external_project_id = $7, provider_updated_at = $8::timestamptz,
-             project_id = (select p.project_id from claude_archive.projects p
-                           where p.account_id = c.account_id and p.external_project_id = $7)
-         where c.conversation_id = $1",
-    )
-    .bind(id)
-    .bind(&newest.title)
-    .bind(created)
-    .bind(&newest.parser.parser_identifier)
-    .bind(&newest.parser.parser_version)
-    .bind(digest)
-    .bind(&newest.project_external_id)
-    .bind(updated)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-/// Whether a retained export already has a revision of the conversation. It has none when a deleted
-/// export had brought the same version before it.
-async fn has_revision(
-    tx: &mut Tx<'_>,
-    export_id: Uuid,
-    conversation_id: Uuid,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "select exists (select 1 from claude_archive.revisions
-                        where subject_kind = 'conversation' and subject_id = $1
-                          and export_id = $2)",
-    )
-    .bind(conversation_id)
-    .bind(export_id)
-    .fetch_one(&mut **tx)
-    .await
-}
-
-/// The exports whose version of a conversation was history when they were imported.
-type PastExports = HashSet<Uuid>;
-
-/// Applies what the retained exports presented of an Artifact one after the other, as the importer
-/// does: current content brings its names and the text of its versions, and its new versions go after the ones that are there. An
-/// export whose version of the conversation is history only puts missing versions before them.
-async fn restore_artifact(
-    tx: &mut Tx<'_>,
-    id: Uuid,
-    standings: &mut HashMap<Uuid, PastExports>,
-) -> Result<(), PrivacyDeletionExecutionError> {
-    let held = retained_versions(tx, ARTIFACT, id).await?;
-    let conversation: Option<Uuid> = sqlx::query_scalar(
-        "select coalesce(a.conversation_id, m.conversation_id) from claude_archive.artifacts a
-         left join claude_archive.messages m on m.message_id = a.message_id
-         where a.artifact_id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&mut **tx)
-    .await?
-    .flatten();
-    if let Some(conversation) = conversation
-        && !standings.contains_key(&conversation)
-    {
-        standings.insert(conversation, past_exports(tx, conversation).await?);
-    }
-    let past_exports = conversation.and_then(|conversation| standings.get(&conversation));
-    let mut names: Option<ArtifactVersions> = None;
-    let mut order: Vec<String> = Vec::new();
-    let mut contents: HashMap<String, ArtifactVersionContent> = HashMap::new();
-    for (export_id, _, snapshot) in held {
-        let shown: ArtifactVersions = serde_json::from_value(snapshot)?;
-        let past = past_exports.is_some_and(|past| past.contains(&export_id));
-        let mut missing: Vec<String> = Vec::new();
-        for version in &shown.versions {
-            let name = &version.external_id;
-            let held = contents.get(name);
-            if held
-                .is_none_or(|held| !past && (version.blob_ref.is_some() || held.blob_ref.is_none()))
-            {
-                if held.is_none() {
-                    missing.push(name.clone());
-                }
-                contents.insert(name.clone(), version.clone());
-            }
-        }
-        if past {
-            missing.append(&mut order);
-            order = missing;
-        } else {
-            order.append(&mut missing);
-        }
-        if names.is_none() || !past {
-            names = Some(shown);
-        }
-    }
-    let Some(names) = names else {
-        return Ok(());
-    };
-    write_names(tx, id, &names).await?;
-    for (name, place) in order.iter().zip(0_i64..) {
-        if let Some(version) = contents.get(name) {
-            // The row is there: the deletion keeps every version that a retained export presented.
-            write_version(tx, id, version, place, Replace::Always).await?;
-        }
-    }
-    // A version that a retained export showed only to an earlier parser is in no snapshot. It goes
-    // first, so it is not taken for the latest one.
-    let stored: Vec<String> = sqlx::query_scalar(
-        "select external_version_id from claude_archive.artifact_versions
-         where artifact_id = $1 order by version_index",
-    )
-    .bind(id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let places: Vec<&str> = stored
-        .iter()
-        .filter(|name| !contents.contains_key(*name))
-        .chain(&order)
-        .map(String::as_str)
-        .collect();
-    Ok(order_versions(tx, id, &places).await?)
-}
-
-/// The retained exports whose version of the conversation the provider changed before the version
-/// that was current when they arrived.
-async fn past_exports(tx: &mut Tx<'_>, conversation_id: Uuid) -> Result<PastExports, sqlx::Error> {
-    let clocks: Vec<(Uuid, Option<String>)> = sqlx::query_as(
-        "select o.export_id, v.snapshot ->> 'updated_at'
-         from claude_archive.export_observations o
-         join claude_archive.exports e on e.export_id = o.export_id
-         join claude_archive.entity_versions v
-           on v.entity_kind = o.subject_kind and v.entity_id = o.subject_id
-          and v.content_digest = o.content_digest
-         where o.subject_kind = 'conversation' and o.subject_id = $1
-         order by e.received_at, e.export_id",
-    )
-    .bind(conversation_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut current: Option<String> = None;
-    let mut past = PastExports::new();
-    for (export_id, clock) in clocks {
-        if changed_before(clock.as_deref(), current.as_deref()) {
-            past.insert(export_id);
-        } else {
-            current = clock;
-        }
-    }
-    Ok(past)
 }
 
 /// A project is `locally_backed_up` exactly when it has sources and all are verified, so the

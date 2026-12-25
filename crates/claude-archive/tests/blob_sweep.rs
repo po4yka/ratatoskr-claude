@@ -137,8 +137,8 @@ async fn a_deletion_after_a_failed_erasure_leaves_no_byte_after_the_next_pass() 
     let (first, second) = (home("first text", OLD), home("second text", NEW));
     setup.import(&first).await;
     setup.import(&second).await;
-    // The import erased the replaced text after its commit. Here that did not happen.
-    let replaced = leave(&setup, "first text").unwrap_or_default();
+    // A text that no row names and whose erasure failed.
+    let left_over = leave(&setup, "left over").unwrap_or_default();
     setup.delete(&first).await;
     setup.delete(&second).await;
     let before = setup.blobs();
@@ -155,7 +155,7 @@ async fn a_deletion_after_a_failed_erasure_leaves_no_byte_after_the_next_pass() 
         .collect();
     setup.finish().await;
 
-    assert!(before.contains(&replaced), "no deletion finds the text");
+    assert!(before.contains(&left_over), "no deletion finds the text");
     assert_eq!(report.map(|report| report.erased), Some(1));
     assert_eq!(left, evidence, "only the evidence of the deletions stays");
     assert_eq!(evidence.len(), 2);

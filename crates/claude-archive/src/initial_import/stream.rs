@@ -291,8 +291,8 @@ impl InitialImportWorker {
         let references = referenced_blobs(&artifacts, &outcomes);
         stored.extend(references.iter().map(|blob| blob.digest_hex.clone()));
         crate::blob_protocol::confirm(&self.blobs, &references, &staged_bytes(&record.parsed))?;
-        let repeated = persist_initial_projection(tx, record, &outcomes, released).await?;
-        persist_artifacts(tx, record, &artifacts, &repeated, released).await?;
+        let conversations = persist_initial_projection(tx, record, &outcomes, released).await?;
+        persist_artifacts(tx, record, &artifacts, &conversations, released).await?;
         Ok(ArchiveCompletenessReport::from_ingest(
             String::new(),
             &record.parsed,

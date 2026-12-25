@@ -31,13 +31,14 @@ The import ingests every knowledge file before it builds the completeness report
 
 - One row per file serves all exports, and each export is recorded as an observer of it.
 - Its evidence only improves: verified over quarantined over reference only. A later export that carries the
-  bytes upgrades the row; a later export that only references the file changes nothing.
+  bytes upgrades the row; a later export that only references the file changes no bytes.
 - A project is `locally_backed_up` exactly when it has at least one source and all of them are verified.
 - Every knowledge blob is registered under its digest lock before the first row that references it. If an
   erasure removed it since ingest, the import stores it again from the bytes it holds, so no committed row
   references a missing blob.
-- Known gap: when a later verified upload brings different bytes for the same file id, the row points to the
-  new blob, and no deletion finds the replaced one. Rows are not versioned.
+- Each export keeps a version of the file it presented: its name, its type and its blob. When a later upload brings
+  different bytes for the same file id, the row points to the new blob, and the earlier one stays until no export
+  presents it.
 
 What a deletion does with these rows is in [privacy deletion](privacy-deletion.md).
 

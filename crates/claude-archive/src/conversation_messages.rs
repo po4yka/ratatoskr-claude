@@ -14,26 +14,46 @@ use crate::{ContentPart, Conversation, Message};
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
-/// The provider ids of the messages a conversation holds. With `other_than`, only those that an
-/// export other than this one presented.
+/// The provider ids of the messages a conversation holds.
 pub(crate) async fn stored_messages(
     tx: &mut Tx<'_>,
     conversation_id: Uuid,
-    other_than: Option<Uuid>,
 ) -> Result<HashSet<String>, sqlx::Error> {
     let ids: Vec<String> = sqlx::query_scalar(
-        "select m.external_message_id from claude_archive.messages m
-         where m.conversation_id = $1 and m.external_message_id is not null
-           and ($2::uuid is null
-                or exists (select 1 from claude_archive.export_observations o
-                           where o.subject_kind = 'message' and o.subject_id = m.message_id
-                             and o.export_id <> $2))",
+        "select external_message_id from claude_archive.messages
+         where conversation_id = $1 and external_message_id is not null",
     )
     .bind(conversation_id)
-    .bind(other_than)
     .fetch_all(&mut **tx)
     .await?;
     Ok(ids.into_iter().collect())
+}
+
+/// Records that this transaction read the messages of `parsed` in the export again, by which a
+/// reparse tells the ones that its parser does not read.
+pub(crate) async fn mark_messages_read(
+    tx: &mut Tx<'_>,
+    export_id: Uuid,
+    conversation_id: Uuid,
+    parsed: &Conversation,
+) -> Result<(), sqlx::Error> {
+    let read: Vec<&str> = parsed
+        .messages
+        .iter()
+        .map(|message| message.external_id.as_str())
+        .collect();
+    sqlx::query(
+        "update claude_archive.export_observations o set observed_at = now()
+         from claude_archive.messages m
+         where o.export_id = $1 and o.subject_kind = 'message' and o.subject_id = m.message_id
+           and m.conversation_id = $2 and m.external_message_id = any($3)",
+    )
+    .bind(export_id)
+    .bind(conversation_id)
+    .bind(&read)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Makes each message of `conversation` exactly what the conversation says: role, model, time,

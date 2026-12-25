@@ -28,7 +28,7 @@ No scope removes another tenant's rows, or a blob that retained evidence still r
   contains it.
 - An item holds a category, an opaque identity and an action. It never holds message text, a title, a filename,
   a raw payload, an organization name, an email or an external account reference.
-- The inventory also erases the texts of Artifact versions that only the removed exports presented.
+- The inventory also erases the texts of Artifact versions and project documents that only the removed exports presented.
 - Each category total equals its number of items, and no row or blob of the scope is missing from the list.
 
 ## A plan that no longer matches
@@ -77,7 +77,7 @@ registrar still holds. Without them the registration fails with a retryable clas
 - The `ai_archive.archive.imported.v1` outbox rows of the deleted exports, in every scope, because they name
   erased bytes. Those of retained exports stay.
 - A project source that no retained export observed, with its blob unless a remaining row references it. A
-  source that a retained export observed stays with its blob.
+  source that a retained export observed stays, with the name, type and bytes that retained exports presented.
 - A tenant deletion keeps an unpublished `platform.stream_erasure.requested.v1` row, so the stream copies it
   names are still erased.
 
@@ -99,27 +99,32 @@ registrar still holds. Without them the registration fails with a retryable clas
 Several exports share one row per project, conversation and Artifact, so a deletion must not leave the deleted export's
 text in a row it keeps.
 
-- Each export records the digest of every project and conversation version it presented, and of the title, type,
-  language and versions of every Artifact with their texts. `entity_versions` keeps one snapshot per distinct version while an
+- Each export records the digest of every project and conversation version it presented, of the name, type and bytes of
+  every project document, and of the title, type, language and versions of every Artifact with their texts. An attachment
+  is part of a message, so it is in the version of its conversation. `entity_versions` keeps one snapshot per distinct version while an
   export names it. A tenant deletion leaves none.
-- Every kept project whose current digest no retained export presented takes the retained version that
-  the provider changed last ([which content is current](import-state.md#which-content-is-current)). A kept
-  conversation or Artifact is written again from the retained versions, in the order the exports arrived and with the
-  rules of an import, when that is the case and also when a deleted export observed it. The titles, messages, parts,
-  versions, their texts and their order are then those of an import of the retained exports alone.
+- Every kept project, conversation or Artifact that a deleted export observed, or whose current digest no retained
+  export presented, is written again from the retained versions, in the order in which the exports were received and with
+  the [rules of an import](import-state.md#which-content-is-current). A project brings its documents with it. The names,
+  messages, parts, documents, Artifact versions, their texts and their order are then those of an import of the retained
+  exports alone.
 - The remaining facts of a deleted archive are removed from the outbox under retained subjects too.
 - Knowledge drops everything announced under a tombstoned archive. Each surviving project, conversation and
   Artifact whose latest fact names a deleted archive is therefore announced again as `updated`, in the same
   transaction and stamped after the tombstone. The fact carries the restored content, and its
   `import_provenance` names the earliest retained export that presented it and that archive's recorded owner.
 - A survivor whose latest fact already names a retained archive is not announced again, except when the
-  restored conversation or Artifact differs from that fact.
+  restored record differs from that fact.
+- An older archive that adds something announces the current content under its own name. So every earlier fact about a
+  record that a deleted export observed goes too when it says something else than the restored record, whichever archive
+  it names. The copies of it in the stream are erased like the others.
 - Only rows of the accounts the request owns are read or rewritten.
 
 Tests: `crates/claude-archive/tests/privacy_deletion.rs`,
 `crates/claude-archive/tests/privacy_deletion_owner.rs`,
 `crates/claude-archive/tests/privacy_deletion_survivors.rs`,
 `crates/claude-archive/tests/privacy_deletion_survivor_content.rs`,
+`crates/claude-archive/tests/one_rule.rs`,
 `crates/claude-archive/tests/privacy_deletion_outdated.rs`,
 `crates/claude-archive/tests/artifact_text.rs`,
 `crates/claude-archive/tests/message_text.rs`,

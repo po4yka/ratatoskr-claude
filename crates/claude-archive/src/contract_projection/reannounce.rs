@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use super::loaders::{
     ARCHIVE_IMPORTED, ARTIFACT_ADDED, ARTIFACT_UPDATED, ArtifactScope, CONVERSATION_ADDED,
-    CONVERSATION_UPDATED, PROJECT_ADDED, PROJECT_UPDATED, fact_ids, latest_envelope,
-    load_artifacts, load_conversations, load_projects, timestamp_text,
+    CONVERSATION_UPDATED, PROJECT_ADDED, PROJECT_UPDATED, fact_ids, load_artifacts,
+    load_conversations, load_projects, timestamp_text,
 };
 use super::*;
 use crate::announced_subjects;
@@ -164,51 +164,61 @@ impl RetainedImport {
     }
 }
 
-/// The provenance a fact was announced with, which is all the latest fact is read for here.
-#[derive(serde::Deserialize)]
-struct Announced {
-    import_provenance: AiArchiveProvenance,
+/// What the earlier facts of one survivor ask for.
+#[derive(Default)]
+struct Repair {
+    /// Whether the survivor is announced again.
+    again: bool,
+    /// The facts that leave the outbox of this service, because they do not say what the restored
+    /// row says.
+    stale: Vec<Uuid>,
 }
 
-/// The provenance and conversation a fact was announced with.
-#[derive(serde::Deserialize)]
-struct AnnouncedConversation {
-    import_provenance: AiArchiveProvenance,
-    conversation: AiConversation,
-}
-
-/// The provenance and Artifact a fact was announced with.
-#[derive(serde::Deserialize)]
-struct AnnouncedArtifact {
-    import_provenance: AiArchiveProvenance,
-    artifact: AiArtifact,
-}
-
-/// Whether the latest fact of this project names one of the archives being tombstoned.
-async fn announced_under_deleted(
+/// Compares every fact of one subject with the restored row.
+///
+/// The survivor is announced again when its latest fact names a deleted archive or says something
+/// else than the row. An import of an older archive announces the current content under its own
+/// name, so a fact under a retained archive can hold text that only the deleted one had, also when
+/// a later fact follows it. The facts are read one at a time, because together they can be larger
+/// than the memory of the process.
+async fn repair<T: serde::de::DeserializeOwned + PartialEq>(
     transaction: &mut Transaction<'_, Postgres>,
     deletion: &Deletion<'_>,
     owner: TenantRef,
-    aggregate_id: &str,
-) -> Result<bool, ReparseError> {
-    let latest = latest_envelope(
-        transaction,
-        owner,
-        "project",
-        aggregate_id,
-        [PROJECT_ADDED, PROJECT_UPDATED],
-        None,
-    )
-    .await?;
-    Ok(latest
-        .and_then(|envelope| {
-            serde_json::from_value::<Announced>(serde_json::Value::Object(envelope.payload)).ok()
-        })
-        .is_some_and(|fact| {
-            deletion
-                .archives
-                .contains(&fact.import_provenance.ai_archive_id.0)
-        }))
+    (kind, aggregate_id): (&str, &str),
+    (event_types, scope): ([&str; 2], Option<&ArtifactScope>),
+    restored: &T,
+) -> Result<Repair, ReparseError> {
+    let facts = fact_ids(transaction, owner, kind, aggregate_id, event_types, scope).await?;
+    let mut repair = Repair::default();
+    for (place, fact) in facts.iter().enumerate() {
+        let (archive, said): (Option<String>, Option<serde_json::Value>) = sqlx::query_as(
+            "select envelope #>> '{payload,import_provenance,ai_archive_id}',
+                    envelope #> array['payload', $2::text]
+             from claude_archive.outbox_events where event_id = $1",
+        )
+        .bind(fact)
+        .bind(kind)
+        .fetch_one(&mut **transaction)
+        .await?;
+        let differs = said
+            .and_then(|said| serde_json::from_value::<T>(said).ok())
+            .is_none_or(|said| said != *restored);
+        if place == 0 {
+            let under_deleted = archive
+                .and_then(|archive| Uuid::parse_str(&archive).ok())
+                .is_some_and(|archive| deletion.archives.contains(&archive));
+            repair.again = under_deleted || differs;
+            if differs {
+                // The new fact replaces all of them.
+                repair.stale = facts;
+                return Ok(repair);
+            }
+        } else if differs {
+            repair.stale.push(*fact);
+        }
+    }
+    Ok(repair)
 }
 
 /// The earliest retained export that presented the content each subject holds now, by
@@ -249,7 +259,8 @@ async fn earliest_retained(
     Ok(by_export)
 }
 
-/// Announces again every survivor whose latest fact names a deleted archive, and returns how many.
+/// Announces again every survivor whose latest fact names a deleted archive or says something else
+/// than the restored row, removes the earlier facts that do, and returns how many it announced.
 ///
 /// Runs in the row-removal transaction, after the rows are gone, so a survivor is read as the rows
 /// now stand. Projects come first, then conversations and Artifacts, the order an import uses.
@@ -266,7 +277,9 @@ pub(crate) async fn reannounce(
         deletion,
         enqueued: 0,
     };
-    for fact in projects(transaction, deletion, &provider, &survivors.projects).await? {
+    let (facts, outdated) = projects(transaction, deletion, &provider, &survivors.projects).await?;
+    drop_published_fact_rows(transaction, deletion.erasure, &outdated).await?;
+    for fact in facts {
         queue.push(transaction, &fact).await?;
     }
     let (again, outdated) =
@@ -309,13 +322,15 @@ impl Queue<'_> {
     }
 }
 
+/// The project facts to announce again, and the earlier facts that leave ([`repair`]).
 async fn projects(
     transaction: &mut Transaction<'_, Postgres>,
     deletion: &Deletion<'_>,
     provider: &AiProvider,
     ids: &[Uuid],
-) -> Result<Vec<ArchiveEventFact>, ReparseError> {
+) -> Result<(Vec<ArchiveEventFact>, Vec<Uuid>), ReparseError> {
     let mut facts = Vec::new();
+    let mut stale = Vec::new();
     let mut omitted = Omitted::default();
     for (export_id, ids) in earliest_retained(transaction, "project", ids).await? {
         let Some(import) = RetainedImport::load(transaction, export_id, deletion).await? else {
@@ -324,9 +339,19 @@ async fn projects(
         let records =
             load_projects(transaction, export_id, provider, &mut omitted, Some(&ids)).await?;
         for record in records {
-            let aggregate = record.project.ai_project_id.as_entity_ref().to_string();
-            if announced_under_deleted(transaction, deletion, import.owner, &aggregate).await? {
-                let project = record.project;
+            let project = record.project;
+            let aggregate = project.ai_project_id.as_entity_ref().to_string();
+            let mut repair = repair(
+                transaction,
+                deletion,
+                import.owner,
+                ("project", &aggregate),
+                ([PROJECT_ADDED, PROJECT_UPDATED], None),
+                &project,
+            )
+            .await?;
+            stale.append(&mut repair.stale);
+            if repair.again {
                 facts.push(ArchiveEventFact::ProjectUpdated(AiProjectUpdated {
                     import_provenance: import.provenance(provider, record.stamp),
                     content_digest: digest(&project)?,
@@ -336,22 +361,16 @@ async fn projects(
             }
         }
     }
-    Ok(facts)
+    Ok((facts, stale))
 }
 
-/// The conversations to announce again with the export that names each, and the earlier facts of
-/// those whose latest fact no longer says what the restored row says.
+/// The conversations to announce again with the export that names each, and the earlier facts that
+/// leave ([`repair`]).
 ///
-/// A conversation is announced again when its latest fact names a deleted archive, and also when
-/// that fact, under a retained archive, differs from the restored conversation: messages that the
-/// current content does not hold stay, so a fact built after the deleted export was imported can
-/// carry a message that only the deleted export had. The new fact replaces the earlier ones, which
-/// leave this service's outbox.
-/// A fact under a retained archive carries that archive's original `imported_at`, the same instant
-/// as the head Knowledge holds; Knowledge replaces the head on an equal `observed_at` when the
-/// event id is later (XR-021 CONTRACTS.md R5-08 rule 2), and this fact's id is minted at deletion
-/// time. The rule is tested in Knowledge; no end-to-end proof is claimed here beyond the workspace
-/// F6 run.
+/// The event id of each fact is minted inside the transaction that holds the lock of the tenant,
+/// and Knowledge takes the greatest event id as the head. The `imported_at` of the provenance does
+/// not decide: it is that of the earliest retained archive, which can be older than the archive of
+/// the head that Knowledge holds.
 async fn conversations(
     transaction: &mut Transaction<'_, Postgres>,
     deletion: &Deletion<'_>,
@@ -373,54 +392,25 @@ async fn conversations(
                 continue;
             };
             let aggregate = conversation.ai_conversation_id.as_entity_ref().to_string();
-            let latest = latest_envelope(
+            let mut repair = repair(
                 transaction,
+                deletion,
                 import.owner,
-                "conversation",
-                &aggregate,
-                [CONVERSATION_ADDED, CONVERSATION_UPDATED],
-                None,
+                ("conversation", &aggregate),
+                ([CONVERSATION_ADDED, CONVERSATION_UPDATED], None),
+                &conversation,
             )
-            .await?
-            .and_then(|envelope| {
-                serde_json::from_value::<AnnouncedConversation>(serde_json::Value::Object(
-                    envelope.payload,
-                ))
-                .ok()
-            });
-            let under_deleted = latest.as_ref().is_some_and(|fact| {
-                deletion
-                    .archives
-                    .contains(&fact.import_provenance.ai_archive_id.0)
-            });
-            let outdated = latest
-                .as_ref()
-                .is_some_and(|fact| fact.conversation != conversation);
-            if !(under_deleted || outdated) {
-                continue;
+            .await?;
+            stale.append(&mut repair.stale);
+            if repair.again {
+                again.push((Arc::clone(&import), id));
             }
-            if outdated {
-                stale.extend(
-                    fact_ids(
-                        transaction,
-                        import.owner,
-                        "conversation",
-                        &aggregate,
-                        [CONVERSATION_ADDED, CONVERSATION_UPDATED],
-                        None,
-                    )
-                    .await?,
-                );
-            }
-            again.push((Arc::clone(&import), id));
         }
     }
     Ok((again, stale))
 }
 
-/// The Artifact facts to announce again, and the earlier facts they replace, as for
-/// [`conversations`]: a fact under a retained archive can name the latest version that only the
-/// deleted export had.
+/// The Artifact facts to announce again, and the earlier facts that leave ([`repair`]).
 async fn artifacts(
     transaction: &mut Transaction<'_, Postgres>,
     deletion: &Deletion<'_>,
@@ -449,44 +439,17 @@ async fn artifacts(
                 .map_err(|_| ArchiveEventError::Identifier)?
                 .to_string();
             let scope = ArtifactScope::of(&record.artifact);
-            let event_types = [ARTIFACT_ADDED, ARTIFACT_UPDATED];
-            let latest = latest_envelope(
+            let mut repair = repair(
                 transaction,
+                deletion,
                 import.owner,
-                "artifact",
-                &aggregate,
-                event_types,
-                Some(&scope),
+                ("artifact", &aggregate),
+                ([ARTIFACT_ADDED, ARTIFACT_UPDATED], Some(&scope)),
+                &record.artifact,
             )
-            .await?
-            .and_then(|envelope| {
-                serde_json::from_value::<AnnouncedArtifact>(serde_json::Value::Object(
-                    envelope.payload,
-                ))
-                .ok()
-            });
-            let Some(latest) = latest else {
-                continue;
-            };
-            let outdated = latest.artifact != record.artifact;
-            if outdated {
-                stale.extend(
-                    fact_ids(
-                        transaction,
-                        import.owner,
-                        "artifact",
-                        &aggregate,
-                        event_types,
-                        Some(&scope),
-                    )
-                    .await?,
-                );
-            }
-            if outdated
-                || deletion
-                    .archives
-                    .contains(&latest.import_provenance.ai_archive_id.0)
-            {
+            .await?;
+            stale.append(&mut repair.stale);
+            if repair.again {
                 facts.push(ArchiveEventFact::ArtifactUpdated(AiArtifactUpdated {
                     import_provenance: import
                         .provenance(provider, (record.parser_name, record.parser_version)),
