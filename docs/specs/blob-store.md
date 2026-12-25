@@ -39,16 +39,22 @@ store at every start and then every 24 hours.
 | File | Erased when |
 |---|---|
 | A blob that no row names | It was not written for 1 day |
-| A raw archive that no row names, which is any blob that begins like a ZIP | It was not written for 30 days |
+| A raw archive that no row names, which is any blob that begins like a ZIP | 31 days after a pass of this database saw it first |
 | A file of an upload in `staging` | It was not written for 1 day |
 | A blob from before the database was created | Never |
 | A file or a folder with a name that this store does not write | Never |
 
 - The month is the retention of a raw archive without a row. It is for a restore: after a backup is restored, the
   database does not know the archives that came after the backup, and nothing can make them again. Everything else can
-  be read from its archive again. An operator who restores a backup has this time to copy the files or to send the
-  archives again.
-- `claude_archive.database_origin` holds the time when the database was created. A new database over an old store
+  be read from its archive again. An operator who restores a backup has at least 30 days to copy the files or to send
+  the archives again, however old the backup is.
+- `claude_archive.database_origin` holds when the last complete pass began, and a restored database holds the time from
+  its backup. A raw archive without a row that was written later is new to the database: the pass sets its file time to
+  its own start. All others go by the file time. When a pass stops early or cannot read or renew such a file, the time
+  stays as it was, and the next pass renews them again.
+- A pass looks at no file of the last day. So a raw archive that came within a day before a pass can count from its
+  file time, which is why the limit has one day more than the month.
+- The same row holds the time when the database was created. A new database over an old store
   erases nothing of it.
 - The pass reads the names of one folder at a time and looks up 100 blobs at once, without a lock. Those that no row
   names go through the erasure protocol, 100 in one transaction at most. It takes the erasure gate alone and the lock

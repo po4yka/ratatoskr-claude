@@ -1,5 +1,10 @@
 //! The daily pass over the blob store erases what no row names (`docs/specs/blob-store.md`).
 
+#![expect(
+    clippy::expect_used,
+    reason = "integration-test scaffolding: a failed setup step must fail the test loudly"
+)]
+
 #[allow(
     dead_code,
     reason = "the shared setup also has helpers this file does not use"
@@ -55,20 +60,46 @@ fn leave(setup: &Setup, text: &str) -> Result<String, StoreError> {
     Ok(setup.store.store(media_type, text.as_bytes())?.digest_hex)
 }
 
-async fn sweep(setup: &Setup) -> Option<SweepReport> {
-    // The disposable database is younger than the files that a test makes old.
-    let _aged = setup
-        .texts(
-            "update claude_archive.database_origin set created_at = now() - interval '1 year'
-             returning created_at::text",
-        )
-        .await;
+/// A pass whose predecessor began `days` ago, over a database that is older than every file.
+async fn sweep_after(setup: &Setup, days: i32) -> Option<SweepReport> {
+    sqlx::query(
+        "update claude_archive.database_origin
+         set created_at = now() - interval '1 year', last_sweep_at = now() - make_interval(days => $1)",
+    )
+    .bind(days)
+    .execute(setup.db.database.pool())
+    .await
+    .expect("the last pass gets its time");
+    next_sweep(setup).await
+}
+
+/// The next pass of the same database.
+async fn next_sweep(setup: &Setup) -> Option<SweepReport> {
     BlobSweeper::new(setup.db.database.pool().clone(), setup.store.clone())
         .sweep(SweepAges {
             raw_archive: DAY * 30,
             other: DAY,
         })
         .await
+        .ok()
+}
+
+async fn sweep(setup: &Setup) -> Option<SweepReport> {
+    sweep_after(setup, 1).await
+}
+
+fn leave_archive(setup: &Setup) -> String {
+    let media_type = MediaType::parse("application/zip").expect("a media type");
+    setup
+        .store
+        .store(media_type, &home("not received", OLD))
+        .expect("the archive is stored")
+        .digest_hex
+}
+
+fn written(setup: &Setup, digest: &str) -> Option<SystemTime> {
+    std::fs::metadata(path_of(setup, digest))
+        .and_then(|metadata| metadata.modified())
         .ok()
 }
 
@@ -251,13 +282,7 @@ async fn a_file_from_before_the_database_stays() {
 #[tokio::test]
 async fn a_raw_archive_without_a_row_stays_for_a_month_and_is_counted() {
     let setup = Setup::new("sweep-raw").await;
-    let raw = home("not received", OLD);
-    let media_type = MediaType::parse("application/zip").expect("a media type");
-    let digest = setup
-        .store
-        .store(media_type, &raw)
-        .expect("the archive is stored")
-        .digest_hex;
+    let digest = leave_archive(&setup);
     assert!(age(&path_of(&setup, &digest), DAY * 29));
     let month = sweep(&setup).await;
     let kept = setup.blobs().contains(&digest);
@@ -326,4 +351,53 @@ async fn the_reference_check_reads_every_column_that_names_a_blob() {
         [("privacy_deletion_items".to_owned(), "blob_ref".to_owned())],
         "an item names what a deletion erases, and no other column may be left out"
     );
+}
+
+#[tokio::test]
+async fn the_month_of_a_raw_archive_begins_when_this_database_first_sees_it() {
+    let setup = Setup::new("sweep-restore").await;
+    let digest = leave_archive(&setup);
+    assert!(age(&path_of(&setup, &digest), DAY * 40));
+    // The restored backup is 45 days old, so it does not know the archive.
+    let restored = sweep_after(&setup, 45).await;
+    let first = written(&setup, &digest);
+    let next = next_sweep(&setup).await;
+    let second = written(&setup, &digest);
+    assert!(age(&path_of(&setup, &digest), DAY * 40));
+    let later = next_sweep(&setup).await;
+    setup.finish().await;
+
+    let counts = |report: SweepReport| (report.erased, report.raw_archives_kept);
+    assert_eq!(restored.map(counts), Some((0, 1)));
+    assert!(first.is_some_and(|time| time.elapsed().is_ok_and(|age| age < DAY)));
+    assert_eq!(next.map(counts), Some((0, 0)), "too young for a look");
+    assert_eq!(second, first);
+    assert_eq!(later.map(counts), Some((1, 0)));
+}
+
+#[tokio::test]
+async fn a_pass_renews_a_raw_archive_only_once() {
+    let setup = Setup::new("sweep-once").await;
+    let digest = leave_archive(&setup);
+    assert!(age(&path_of(&setup, &digest), DAY * 40));
+    let first = sweep_after(&setup, 45).await;
+    // Two days go by for the file and for the time of the pass, which are the same.
+    let renewed = written(&setup, &digest).expect("the archive is still there");
+    let two_days_ago = renewed - DAY * 2;
+    std::fs::File::open(path_of(&setup, &digest))
+        .and_then(|file| file.set_modified(two_days_ago))
+        .expect("the file gets its age");
+    sqlx::query(
+        "update claude_archive.database_origin set last_sweep_at = last_sweep_at - interval '2 days'",
+    )
+    .execute(setup.db.database.pool())
+    .await
+    .expect("the last pass gets its time");
+    let second = next_sweep(&setup).await;
+    let left = written(&setup, &digest);
+    setup.finish().await;
+
+    let kept = |report: SweepReport| report.raw_archives_kept;
+    assert_eq!((first.map(kept), second.map(kept)), (Some(1), Some(1)));
+    assert_eq!(left, Some(two_days_ago), "the month goes on");
 }

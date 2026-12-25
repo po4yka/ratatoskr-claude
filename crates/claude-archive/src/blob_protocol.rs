@@ -213,11 +213,10 @@ pub(crate) async fn erase_batch(
         {
             continue;
         }
-        if let Ok(blob) = store.locate(digest) {
-            match store.erase(&blob) {
-                Ok(_) => outcome.erased += 1,
-                Err(error) => outcome.failed.push(error),
-            }
+        match store.locate(digest).and_then(|blob| store.erase(&blob)) {
+            Ok(_) => outcome.erased += 1,
+            Err(StoreError::Missing { .. }) => {}
+            Err(error) => outcome.failed.push(error),
         }
     }
     tx.commit().await?;
@@ -254,4 +253,42 @@ fn restore(
         .ok_or(BlobRegistrationError::Erased { digest_hex })?;
     store.store(reference.media_type.clone(), bytes)?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use crate::MediaType;
+    use crate::blob_store::scratch;
+    use crate::test_support::TestDatabase;
+
+    #[tokio::test]
+    async fn a_blob_that_cannot_be_located_is_counted_and_a_missing_one_is_not() {
+        let db = TestDatabase::create().await.expect("a disposable database");
+        let (root, outside) = (
+            scratch::temp_root("erase-link"),
+            scratch::temp_root("erase-outside"),
+        );
+        let store = BlobStore::open(&root).expect("the blob store opens");
+        let media_type = MediaType::parse("text/plain").expect("a media type");
+        let linked = store
+            .store(media_type, b"linked")
+            .expect("the bytes are stored")
+            .digest_hex;
+        let folder = root.join("sha256").join(linked.split_at(2).0);
+        let moved = outside.join("folder");
+        std::fs::create_dir_all(&outside).expect("the other folder is made");
+        std::fs::rename(&folder, &moved).expect("the folder moves");
+        std::os::unix::fs::symlink(&moved, &folder).expect("the folder becomes a link");
+        let batch = [linked, "0".repeat(64)];
+        let outcome = erase_batch(db.database.pool(), &store, &batch, None).await;
+        let left = moved.read_dir().map_or(0, Iterator::count);
+        db.cleanup().await.expect("cleanup succeeds");
+        scratch::remove(&root);
+        scratch::remove(&outside);
+
+        let counts = outcome.map(|outcome| (outcome.erased, outcome.failed.len()));
+        assert_eq!(counts.ok(), Some((0, 1)));
+        assert_eq!(left, 1, "nothing outside the store is erased");
+    }
 }

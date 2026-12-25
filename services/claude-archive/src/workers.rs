@@ -39,9 +39,10 @@ const IMPORT_INTERVAL: Duration = Duration::from_millis(250);
 /// The pause between two passes over the blob store.
 const SWEEP_INTERVAL: Duration = Duration::from_hours(24);
 /// From which age a blob without a row is erased. The month gives the operator time to see in the
-/// log that a restored database does not know the archives after the backup.
+/// log that a restored database does not know the archives after the backup. It has one day more,
+/// because a pass looks at no file of the last day.
 const SWEEP_AGES: SweepAges = SweepAges {
-    raw_archive: Duration::from_hours(30 * 24),
+    raw_archive: Duration::from_hours(31 * 24),
     other: Duration::from_hours(24),
 };
 

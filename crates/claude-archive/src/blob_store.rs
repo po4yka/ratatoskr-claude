@@ -404,7 +404,7 @@ impl BlobStore {
     ) -> Result<BlobRef, StoreError> {
         let target = self.path_for_digest(digest_hex);
         if target.exists() {
-            Self::renew(&target)?;
+            Self::renew_file(&target, SystemTime::now())?;
             // Deduplicate only when the resident bytes really are these bytes;
             // anything else under the key is foreign content that must never
             // be replaced.
@@ -426,7 +426,7 @@ impl BlobStore {
             }
             // Another writer placed an object here first. It is acceptable
             // only when it is exactly these bytes.
-            Self::renew(&target)?;
+            Self::renew_file(&target, SystemTime::now())?;
             let matching = Self::verify_resident(&target, length, digest_hex)?;
             if !matching {
                 return Err(StoreError::Collision {
@@ -438,11 +438,16 @@ impl BlobStore {
         Ok(Self::reference(media_type, digest_hex, length))
     }
 
-    /// Makes a resident object as old as one that is written now, because the caller has no row for
-    /// it yet and [`BlobSweeper`](crate::blob_sweep::BlobSweeper) goes by the age.
-    fn renew(target: &Path) -> Result<(), StoreError> {
-        fs::File::open(target)?.set_modified(SystemTime::now())?;
+    /// Gives a resident object a new age. A caller that stores the same bytes again has no row for
+    /// them yet, and [`BlobSweeper`](crate::blob_sweep::BlobSweeper) goes by the age.
+    fn renew_file(target: &Path, written: SystemTime) -> Result<(), StoreError> {
+        fs::File::open(target)?.set_modified(written)?;
         Ok(())
+    }
+
+    /// Makes the object under `digest_hex` look as if it was stored at `written`.
+    pub(crate) fn renew(&self, digest_hex: &str, written: SystemTime) -> Result<(), StoreError> {
+        Self::renew_file(&self.path_for_digest(digest_hex), written)
     }
 
     /// When the bytes under `digest_hex` were stored last.

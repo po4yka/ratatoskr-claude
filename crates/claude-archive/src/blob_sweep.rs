@@ -20,7 +20,8 @@ pub struct SweepReport {
     pub erased: u64,
     /// Files of uploads that ended without a blob.
     pub erased_staging: u64,
-    /// Raw archives that no row names and that are still there, because they are not old enough.
+    /// Raw archives that no row names and that are still there: this database saw them first in this
+    /// pass, or they are not old enough.
     pub raw_archives_kept: u64,
     /// Blobs that no row names and that could not be erased, for example damaged ones.
     pub failed: u64,
@@ -45,6 +46,11 @@ pub struct SweepAges {
 struct Limits {
     /// When the database was created.
     origin: SystemTime,
+    /// When this pass began, in whole seconds.
+    start: SystemTime,
+    /// When the last complete pass began. A raw archive that was written later is new to this
+    /// database.
+    last_sweep: Option<SystemTime>,
     raw_archive: SystemTime,
     other: SystemTime,
 }
@@ -88,16 +94,25 @@ impl BlobSweeper {
     /// Returns [`SweepError`] when the database or the listing fails. What was erased until then
     /// stays erased, and a repeated call is safe.
     pub async fn sweep(&self, ages: SweepAges) -> Result<SweepReport, SweepError> {
-        let created: f64 = sqlx::query_scalar(
-            "select extract(epoch from created_at)::float8 from claude_archive.database_origin",
+        let (created, last_sweep): (f64, Option<f64>) = sqlx::query_as(
+            "select extract(epoch from created_at)::float8,
+                    extract(epoch from last_sweep_at)::float8
+             from claude_archive.database_origin",
         )
         .fetch_one(&self.pool)
         .await?;
-        let origin = SystemTime::UNIX_EPOCH + Duration::from_secs_f64(created.max(0.0));
-        let now = SystemTime::now();
-        let before = |age| now.checked_sub(age).unwrap_or(SystemTime::UNIX_EPOCH);
+        let at = |seconds: f64| SystemTime::UNIX_EPOCH + Duration::from_secs_f64(seconds.max(0.0));
+        // Whole seconds, so that the file system and the database keep the time as it is.
+        let started = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(started);
+        let before = |age| start.checked_sub(age).unwrap_or(SystemTime::UNIX_EPOCH);
         let limits = Limits {
-            origin,
+            origin: at(created),
+            start,
+            last_sweep: last_sweep.map(at),
             raw_archive: before(ages.raw_archive),
             other: before(ages.other),
         };
@@ -111,6 +126,7 @@ impl BlobSweeper {
             unrecognized: folders.unrecognized + foreign_staging,
             ..SweepReport::default()
         };
+        let mut complete = true;
         for folder in folders.names {
             let store = self.store.clone();
             let listed = tokio::task::spawn_blocking(move || store.objects(&folder)).await??;
@@ -121,8 +137,17 @@ impl BlobSweeper {
                 .filter(|(_, written)| *written < limits.other)
                 .collect();
             for batch in old.chunks(ERASE_BATCH) {
-                self.sweep_batch(batch, limits, &mut report).await?;
+                complete &= self.sweep_batch(batch, limits, &mut report).await?;
             }
+        }
+        if complete {
+            sqlx::query(
+                "update claude_archive.database_origin
+                 set last_sweep_at = to_timestamp($1::bigint::float8)",
+            )
+            .bind(i64::try_from(started).unwrap_or(i64::MAX))
+            .execute(&self.pool)
+            .await?;
         }
         metrics::counter!(ERASED_METRIC).increment(report.erased);
         tracing::info!(
@@ -137,18 +162,20 @@ impl BlobSweeper {
         Ok(report)
     }
 
+    /// Returns whether each raw archive of the batch that is new to this database got its new age.
     async fn sweep_batch(
         &self,
         batch: &[(String, SystemTime)],
         limits: Limits,
         report: &mut SweepReport,
-    ) -> Result<(), SweepError> {
+    ) -> Result<bool, SweepError> {
         let keys: Vec<String> = batch
             .iter()
             .map(|(digest, _)| format!("sha256/{digest}"))
             .collect();
         let named = referenced_among(&mut *self.pool.acquire().await?, &keys).await?;
         let (mut raw_archives, mut others) = (Vec::new(), Vec::new());
+        let mut complete = true;
         for ((digest, written), key) in batch.iter().zip(&keys) {
             if named.contains(key) {
                 continue;
@@ -157,11 +184,26 @@ impl BlobSweeper {
                 report.older_than_database += 1;
                 continue;
             }
-            match self.store.is_zip(digest) {
-                Ok(true) if *written < limits.raw_archive => raw_archives.push(digest.clone()),
-                Ok(true) => report.raw_archives_kept += 1,
-                Ok(false) => others.push(digest.clone()),
-                Err(_) => report.failed += 1,
+            let is_new = limits.last_sweep.is_none_or(|last| *written > last);
+            let kept = match self.store.is_zip(digest) {
+                Ok(false) => {
+                    others.push(digest.clone());
+                    continue;
+                }
+                // Not later than the time of this pass, so the next one does not take it for new.
+                Ok(true) if is_new => self.store.renew(digest, limits.start),
+                Ok(true) if *written < limits.raw_archive => {
+                    raw_archives.push(digest.clone());
+                    continue;
+                }
+                Ok(true) => Ok(()),
+                Err(error) => Err(error),
+            };
+            if kept.is_ok() {
+                report.raw_archives_kept += 1;
+            } else {
+                report.failed += 1;
+                complete = false;
             }
         }
         for (mut unnamed, limit) in [(raw_archives, limits.raw_archive), (others, limits.other)] {
@@ -174,6 +216,6 @@ impl BlobSweeper {
             report.erased += outcome.erased;
             report.failed += outcome.failed.len() as u64;
         }
-        Ok(())
+        Ok(complete)
     }
 }

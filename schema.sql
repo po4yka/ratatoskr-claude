@@ -43,7 +43,10 @@ comment on schema claude_archive is
 -- to an earlier database, whose rows this one does not have.
 create table claude_archive.database_origin (
     singleton  boolean     primary key default true check (singleton),
-    created_at timestamptz not null default now()
+    created_at timestamptz not null default now(),
+    -- When the last complete pass of the blob sweep began. In a restored database it is as old as the
+    -- backup.
+    last_sweep_at timestamptz
 );
 
 insert into claude_archive.database_origin default values;
