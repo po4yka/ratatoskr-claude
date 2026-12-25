@@ -666,15 +666,15 @@ create table claude_archive.export_observations (
 comment on table claude_archive.export_observations is
     'Explicit raw-export provenance for every normalized subject observation.';
 comment on column claude_archive.export_observations.content_digest is
-    'The digest of the version of a project, conversation or Artifact this export presented, naming a row of '
+    'The digest of the version of a project, project document, conversation or Artifact this export presented, naming a row of '
     'entity_versions. Null for every other subject kind.';
 
--- The content each export presented for a project or conversation, and the names and version list
--- of an Artifact, one row per distinct version. The shared row holds only the current version, so
+-- The content each export presented for a project or conversation, the name and text blob of a
+-- project document, and the names and version list of an Artifact, one row per distinct version. The shared row holds only the current version, so
 -- this is what a privacy deletion restores a record from when the export that wrote the current
 -- version is deleted (XR-021 CONTRACTS.md R4-03). A version lives exactly as long as some export
 -- names its digest; the deletion removes the rest, so no content of a deleted export survives here.
--- There is no foreign key: entity_id names a project, a conversation or an Artifact by kind, and
+-- There is no foreign key: entity_id names a project, a document, a conversation or an Artifact by kind, and
 -- deletion removes the versions of records that no longer exist.
 create table claude_archive.entity_versions (
     entity_kind    text        not null,
@@ -684,15 +684,15 @@ create table claude_archive.entity_versions (
     blob_refs      text[]      not null default '{}',
     recorded_at    timestamptz not null default now(),
     constraint entity_versions_pkey primary key (entity_kind, entity_id, content_digest),
-    constraint entity_versions_kind_check check (entity_kind in ('project', 'conversation', 'artifact'))
+    constraint entity_versions_kind_check check (entity_kind in ('project', 'project_source', 'conversation', 'artifact'))
 );
 
 create index entity_versions_blob_refs_idx on claude_archive.entity_versions using gin (blob_refs);
 
 comment on table claude_archive.entity_versions is
-    'One snapshot per distinct version of a project, conversation or Artifact while some export names it.';
+    'One snapshot per distinct version of a project, document, conversation or Artifact while some export names it.';
 comment on column claude_archive.entity_versions.blob_refs is
-    'The blobs that the snapshot names: the texts of the versions of an Artifact. A row names them, so they stay.';
+    'The blobs that the snapshot names: the text of a document or of the versions of an Artifact. A row names them, so they stay.';
 
 create table claude_archive.extracted_artifacts (
     extracted_artifact_id uuid        primary key,

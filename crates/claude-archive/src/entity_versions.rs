@@ -1,11 +1,12 @@
 //! The versions of the records that cumulative exports share (XR-021 CONTRACTS.md R4-03).
 //!
-//! A project, conversation or Artifact is one row per account however many exports contain it, and the row
-//! holds the content that the provider changed last ([`standing`]). Each export that observes the record names the
+//! A project, a document of it, a conversation or an Artifact is one row per account however many
+//! exports contain it, and the row holds the content that the provider changed last
+//! (see `record_restore`). Each export that observes the record names the
 //! digest of the version it presented, and `entity_versions` keeps one snapshot per distinct
 //! digest while some export names it. A privacy deletion that removes the export which wrote the
 //! content of the row restores the record from the snapshots the retained exports still name, so
-//! no content that only a deleted export held survives (see `privacy_deletion::restore`).
+//! no content that only a deleted export held survives (see `record_restore`).
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -14,14 +15,15 @@ use uuid::Uuid;
 
 use ratatoskr_identifiers::WireTimestamp;
 
-use crate::provider_time::provider_instant_text;
+use crate::provider_time::provider_instant;
 use crate::reparse::encode_hex;
-use crate::{ContentPart, Conversation, ParserStamp};
+use crate::{ContentPart, Conversation};
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
 /// The observation kinds that carry a version.
 pub(crate) const PROJECT: &str = "project";
+pub(crate) const SOURCE: &str = "project_source";
 pub(crate) const CONVERSATION: &str = "conversation";
 pub(crate) const ARTIFACT: &str = "artifact";
 
@@ -61,6 +63,55 @@ impl ArtifactVersions {
         let content =
             serde_json::json!([self.title, self.artifact_type, self.language, self.versions]);
         encode_hex(&Sha256::digest(content.to_string().as_bytes()))
+    }
+}
+
+/// What one export presented of a project document. Its text is the blob.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SourceVersion {
+    pub(crate) title: String,
+    pub(crate) media_type: String,
+    pub(crate) blob_ref: Option<String>,
+    pub(crate) byte_size: Option<i64>,
+    pub(crate) locally_backed_up: bool,
+}
+
+impl SourceVersion {
+    pub(crate) fn digest(&self) -> Result<String, serde_json::Error> {
+        Ok(encode_hex(&Sha256::digest(&serde_json::to_vec(self)?)))
+    }
+
+    /// Verified over quarantined over reference only.
+    const fn rank(&self) -> u8 {
+        if self.locally_backed_up {
+            2
+        } else if self.blob_ref.is_some() {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Takes the names of `other`, and its bytes when they are not worse evidence.
+    pub(crate) fn follow(&mut self, other: Self) {
+        self.title.clone_from(&other.title);
+        self.media_type.clone_from(&other.media_type);
+        if other.rank() >= self.rank() {
+            self.take_bytes(other);
+        }
+    }
+
+    /// Takes the bytes of `other` when they are better evidence.
+    pub(crate) fn fill(&mut self, other: Self) {
+        if other.rank() > self.rank() {
+            self.take_bytes(other);
+        }
+    }
+
+    fn take_bytes(&mut self, other: Self) {
+        self.blob_ref = other.blob_ref;
+        self.byte_size = other.byte_size;
+        self.locally_backed_up = other.locally_backed_up;
     }
 }
 
@@ -159,69 +210,72 @@ impl std::io::Write for Hashing {
     }
 }
 
-/// What a record that an export presents is to the row of the account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Standing {
-    /// It becomes the content of the row, which may not exist yet.
-    Current,
-    /// The row holds content that the provider changed later: this version is history.
-    Past(Uuid),
-    /// The same export already brought the later content of the row: nothing is recorded.
-    Repeated(Uuid),
-}
-
 /// Whether the provider wrote `clock` before `other`. Without two times there is no answer, and
 /// the version that comes last is the current one.
 pub(crate) fn is_older(clock: Option<WireTimestamp>, other: Option<WireTimestamp>) -> bool {
     matches!((clock, other), (Some(clock), Some(other)) if clock < other)
 }
 
-/// Compares the provider time of a record with the time of the row that holds it now. The caller
-/// holds the tenant lock.
-///
-/// An export is not older than itself: when another parser reads another time in the only export
-/// that presented the current content, the new reading replaces the old one.
-pub(crate) async fn standing(
-    tx: &mut Tx<'_>,
-    (account_id, export_id): (Uuid, Uuid),
-    (kind, external_id): (&str, &str),
-    updated_at: Option<&str>,
-    parser: &ParserStamp,
-) -> Result<Standing, sqlx::Error> {
-    let later: Option<(Uuid, bool, bool, bool)> = sqlx::query_as(
-        "select r.id,
-                exists (select 1 from claude_archive.export_observations o
-                        where o.subject_kind = r.kind and o.subject_id = r.id
-                          and o.content_digest = r.content_digest and o.export_id = $2),
-                exists (select 1 from claude_archive.export_observations o
-                        where o.subject_kind = r.kind and o.subject_id = r.id
-                          and o.content_digest = r.content_digest and o.export_id <> $2),
-                (r.parser_name, r.parser_version) is not distinct from ($6, $7)
-         from (select 'project' as kind, project_id as id, account_id,
-                      external_project_id as external_id, provider_updated_at, content_digest,
-                      parser_name, parser_version
-               from claude_archive.projects
-               union all
-               select 'conversation', conversation_id, account_id, external_conversation_id,
-                      provider_updated_at, content_digest, parser_name, parser_version
-               from claude_archive.conversations) r
-         where r.account_id = $1 and r.kind = $3 and r.external_id = $4
-           and r.provider_updated_at > $5::timestamptz",
+/// Whether the provider wrote the text `time` before `other`.
+pub(crate) fn changed_before(time: Option<&str>, other: Option<&str>) -> bool {
+    is_older(
+        time.and_then(provider_instant),
+        other.and_then(provider_instant),
     )
-    .bind(account_id)
+}
+
+/// The version of a record that an export presented until now.
+#[derive(Debug)]
+pub(crate) struct Reading {
+    pub(crate) digest: String,
+    pub(crate) snapshot: serde_json::Value,
+    /// Whether this transaction read it, so that the archive holds the record twice. Otherwise
+    /// another parser read it.
+    pub(crate) read_now: bool,
+}
+
+/// What `export_id` presented of the record until now.
+pub(crate) async fn earlier_reading(
+    tx: &mut Tx<'_>,
+    export_id: Uuid,
+    (kind, entity_id): (&str, Uuid),
+) -> Result<Option<Reading>, sqlx::Error> {
+    let row: Option<(String, serde_json::Value, bool)> = sqlx::query_as(
+        "select v.content_digest, v.snapshot, o.observed_at = now()
+         from claude_archive.export_observations o
+         join claude_archive.entity_versions v
+           on v.entity_kind = o.subject_kind and v.entity_id = o.subject_id
+          and v.content_digest = o.content_digest
+         where o.export_id = $1 and o.subject_kind = $2 and o.subject_id = $3",
+    )
     .bind(export_id)
     .bind(kind)
-    .bind(external_id)
-    .bind(provider_instant_text(updated_at))
-    .bind(&parser.parser_identifier)
-    .bind(&parser.parser_version)
+    .bind(entity_id)
     .fetch_optional(&mut **tx)
     .await?;
-    Ok(match later {
-        Some((id, true, _, true)) => Standing::Repeated(id),
-        None | Some((_, true, false, false)) => Standing::Current,
-        Some((id, ..)) => Standing::Past(id),
-    })
+    Ok(row.map(|(digest, snapshot, read_now)| Reading {
+        digest,
+        snapshot,
+        read_now,
+    }))
+}
+
+/// Records that this transaction read again the version that `export_id` presented.
+pub(crate) async fn read_again(
+    tx: &mut Tx<'_>,
+    export_id: Uuid,
+    (kind, entity_id): (&str, Uuid),
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update claude_archive.export_observations set observed_at = now()
+         where export_id = $1 and subject_kind = $2 and subject_id = $3",
+    )
+    .bind(export_id)
+    .bind(kind)
+    .bind(entity_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Records that `export_id` observed the record and which version of it the export presented,

@@ -313,7 +313,7 @@ async fn a_cumulative_series_records_each_exports_own_version() {
     let stray_digests = series
         .count(
             "select count(*) from claude_archive.export_observations
-             where subject_kind not in ('project', 'conversation', 'artifact')
+             where subject_kind not in ('project', 'project_source', 'conversation', 'artifact')
                and content_digest is not null",
         )
         .await;
@@ -368,7 +368,7 @@ async fn a_cumulative_series_records_each_exports_own_version() {
     );
     assert_eq!(
         stray_digests, 0,
-        "only projects, conversations and Artifacts carry a version"
+        "only projects, documents, conversations and Artifacts carry a version"
     );
     assert_eq!(
         presented_messages,

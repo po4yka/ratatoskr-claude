@@ -324,9 +324,10 @@ async fn add_artifact_children(
     Ok(())
 }
 
-/// Erases the texts of Artifact versions that only the removed exports presented.
+/// Erases the texts of Artifact versions and project documents that only the removed exports
+/// presented.
 ///
-/// A kept Artifact can show such a text now. It then takes the text of a retained export in the
+/// A kept record can show such a text now. It then takes the text of a retained export in the
 /// row phase, which decides again whether a row still names the blob.
 async fn add_snapshot_blobs(
     transaction: &mut Transaction<'_, Postgres>,
@@ -346,7 +347,7 @@ async fn add_snapshot_blobs(
                on o.subject_kind = v.entity_kind and o.subject_id = v.entity_id
               and o.content_digest = v.content_digest
              where exists (select 1 from claude_archive.export_observations s
-                           where s.export_id = any($1) and s.subject_kind = 'artifact'
+                           where s.export_id = any($1) and s.subject_kind = v.entity_kind
                              and s.subject_id = v.entity_id)) named
          group by blob having bool_and(removed) order by blob",
     )

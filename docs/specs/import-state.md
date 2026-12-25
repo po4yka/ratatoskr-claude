@@ -65,14 +65,16 @@ that a [privacy deletion](privacy-deletion.md) leaves.
 - A record whose `updated_at` is earlier than that of the current content is history. The archive is recorded as having
   shown it, with a snapshot of its version. The title, the project, the instructions, the stored messages with their
   parents and parts, and the name of a stored project document stay as they are.
-- With equal times, or when one side has no readable time, the content that is written last is the current one. The
-  synthetic schema has no `updated_at`, so this always holds for it.
+- The archives count in the order in which they were received, also when an earlier one is read again later. With equal
+  times, or when one side has no readable time, the later one wins. The synthetic schema has no `updated_at`, so this
+  always holds for it.
 - Current content decides each message it holds: role, model, time, parent and parts become exactly its own, and a part
   that it does not have is removed. An equal part keeps its row, and a changed one gets a new id. Messages that it does
   not hold stay. The place of a message in the list stays as its first import gave it.
 - What only the older archive has still arrives: a project, a conversation, a message, a project document, and the bytes
   of a document that was only a reference. Such a message keeps its own parent.
-- An Artifact and a project document have no time of a change. An Artifact follows its conversation: current
+- An Artifact and a project document have no time of a change. A document follows its project: current content brings
+  its name, its type and its bytes, unless they are worse evidence. An Artifact follows its conversation: current
   content brings its title, type and language. Versions that only the older archive has go before the stored ones, so
   the latest version stays the latest.
 - Equal content from another archive changes nothing: no part row, no revision and no fact. A revision is written when
@@ -86,11 +88,13 @@ that a [privacy deletion](privacy-deletion.md) leaves.
 - Knowledge gets a fact only when the current record changed. A record that became history alone causes none. When the
   older archive adds a message, the conversation is announced again with its current title and that message.
 - The operation ends with the result of its import in every case.
-- An archive is not older than itself. When it holds a record twice, the later `updated_at` counts and the other one
-  leaves no snapshot. When a newer parser reads an earlier time in the only archive that showed the current content,
-  the new reading replaces the old one.
+- An archive shows one version of a record. When it holds a record twice, the version is that of the later
+  `updated_at`, with the messages, Artifact versions and documents that only the other copy has, and the other copy
+  leaves no snapshot. When another parser reads the archive, its reading replaces the earlier one in the same way.
+- After such a second copy or reading, and for an archive that is imported after one that was received later, the record
+  is written again from the versions of all archives. A part that these archives show differently can get a new id then.
 - The archive keeps no list of what was deleted. An archive that is sent after a privacy deletion and holds a deleted
   record brings it back.
 
-Tests: `crates/claude-archive/tests/newer_content.rs`, `crates/claude-archive/tests/message_text.rs`, `crates/claude-archive/tests/import_state.rs`, `crates/claude-archive/tests/import_again.rs`, `crates/claude-archive/tests/import_failure.rs`,
+Tests: `crates/claude-archive/tests/newer_content.rs`, `crates/claude-archive/tests/one_rule.rs`, `crates/claude-archive/tests/message_text.rs`, `crates/claude-archive/tests/import_state.rs`, `crates/claude-archive/tests/import_again.rs`, `crates/claude-archive/tests/import_failure.rs`,
 `crates/claude-archive/tests/claude_export_import.rs`, `services/claude-archive/tests/boot.rs`.

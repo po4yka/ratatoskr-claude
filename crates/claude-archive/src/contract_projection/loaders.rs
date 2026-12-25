@@ -184,7 +184,8 @@ pub(super) async fn latest_envelope(
         .map_err(ReparseError::from)
 }
 
-/// Every fact row of one identity of one tenant, found as [`latest_envelope`] finds the latest one.
+/// Every fact row of one identity of one tenant, the latest first, found as [`latest_envelope`] finds
+/// the latest one.
 pub(super) async fn fact_ids(
     transaction: &mut Transaction<'_, Postgres>,
     owner: TenantRef,
@@ -199,7 +200,8 @@ pub(super) async fn fact_ids(
            and event_type = any($4)
            and (not $5
                 or ((envelope #>> '{payload,artifact,conversation_ref}') is not distinct from $6
-                    and (envelope #>> '{payload,artifact,project_ref}') is not distinct from $7))",
+                    and (envelope #>> '{payload,artifact,project_ref}') is not distinct from $7))
+         order by occurred_at desc, event_id desc",
     )
     .bind(owner.to_string())
     .bind(aggregate_type)

@@ -1,6 +1,6 @@
 //! Verified deterministic replay of preserved raw Claude archives.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::sync::Arc;
 
@@ -10,13 +10,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::contract_projection::ImportProjection;
-use crate::conversation_messages::{persist_messages, record_revision, stored_messages};
-use crate::entity_versions::{self, Standing, conversation_digest};
-use crate::initial_import::{
-    ExportRecord, InitialImportWorker, Tally, completeness_status, record_outcome,
-};
+use crate::initial_import::{InitialImportWorker, Tally, completeness_status, record_outcome};
 use crate::parser_registry::compare_versions;
-use crate::provider_time::provider_instant_text;
 use crate::{
     ArchiveError, ArchiveInventory, BlobRef, BlobStore, CompletenessStatus, CompletenessWarning,
     DetectedSchema, DigestAlgorithm, Limits, MediaType, ParserCapability, ParserExecutionError,
@@ -352,7 +347,8 @@ impl ReparseEngine {
             .await?;
         let after = observations(tx, selected.export_id).await?;
         let mut completeness = tally.report(selected.archive_id);
-        let mut report = compare(selected, &before, &after);
+        let unread = partly_read(tx, selected.export_id).await?;
+        let mut report = compare(selected, &before, &after, unread);
         if !report.warnings.is_empty() {
             // An earlier parser read something that this one does not.
             completeness.warnings.push(CompletenessWarning {
@@ -500,10 +496,42 @@ async fn observations(tx: &mut Tx<'_>, export_id: Uuid) -> Result<Observations, 
         .collect())
 }
 
+/// The conversations that this transaction read in the export without a message that an earlier
+/// parser read there.
+async fn partly_read(tx: &mut Tx<'_>, export_id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select c.external_conversation_id from claude_archive.conversations c
+         join claude_archive.export_observations r
+           on r.export_id = $1 and r.subject_kind = 'conversation'
+          and r.subject_id = c.conversation_id and r.observed_at = now()
+         where exists (select 1 from claude_archive.messages m
+                       join claude_archive.export_observations o
+                         on o.export_id = $1 and o.subject_kind = 'message'
+                        and o.subject_id = m.message_id and o.observed_at <> now()
+                       where m.conversation_id = c.conversation_id)",
+    )
+    .bind(export_id)
+    .fetch_all(&mut **tx)
+    .await
+}
+
 /// Names what the new reading of an export added, changed and no longer has.
-fn compare(selected: &Selected, before: &Observations, after: &Observations) -> ReparseReport {
+///
+/// `unread` are the conversations of which it no longer has a message.
+fn compare(
+    selected: &Selected,
+    before: &Observations,
+    after: &Observations,
+    unread: Vec<String>,
+) -> ReparseReport {
     let mut changes = Vec::new();
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<ReparseWarning> = unread
+        .into_iter()
+        .map(|subject| ReparseWarning {
+            code: COVERAGE_OMISSION.to_owned(),
+            subject_id: Some(subject),
+        })
+        .collect();
     let mut event_subjects = BTreeSet::new();
     for ((subject_kind, id), now) in after {
         let kind = match before.get(&(subject_kind.clone(), *id)) {
@@ -552,157 +580,6 @@ fn compare(selected: &Selected, before: &Observations, after: &Observations) -> 
         event_subjects: event_subjects.into_iter().collect(),
         completeness: String::new(),
     }
-}
-
-/// Writes each conversation of `record` that the export did not present with this content before.
-/// Returns those of which the same export already brought later content.
-pub(crate) async fn apply_conversations(
-    tx: &mut Tx<'_>,
-    record: &ExportRecord,
-) -> Result<Vec<String>, ReparseError> {
-    let mut repeated = Vec::new();
-    for parsed in &record.parsed.conversations {
-        let digest = conversation_digest(parsed)?;
-        if is_presented(tx, record, &parsed.external_id, &digest).await? {
-            continue;
-        }
-        let written = write_conversation(tx, record, parsed, &digest).await?;
-        let kept = match written.standing {
-            Standing::Current => HashSet::new(),
-            // What no other export has is as good as this export reads it.
-            Standing::Past(_) => stored_messages(tx, written.id, Some(record.export_id)).await?,
-            Standing::Repeated(_) => {
-                repeated.push(parsed.external_id.clone());
-                stored_messages(tx, written.id, None).await?
-            }
-        };
-        persist_messages(tx, record.export_id, written.id, parsed, &kept).await?;
-        if written.new_version {
-            record_revision(tx, record.export_id, written.id, parsed).await?;
-        }
-    }
-    Ok(repeated)
-}
-
-/// Whether the export already presented this content of the conversation, which it now does again.
-async fn is_presented(
-    tx: &mut Tx<'_>,
-    record: &ExportRecord,
-    external_id: &str,
-    digest: &str,
-) -> Result<bool, sqlx::Error> {
-    let found = sqlx::query(
-        "update claude_archive.export_observations o set observed_at = now()
-         from claude_archive.conversations c
-         where c.account_id = $1 and c.external_conversation_id = $2 and o.export_id = $3
-           and o.subject_kind = 'conversation' and o.subject_id = c.conversation_id
-           and o.content_digest = $4",
-    )
-    .bind(record.account_id)
-    .bind(external_id)
-    .bind(record.export_id)
-    .bind(digest)
-    .execute(&mut **tx)
-    .await?;
-    Ok(found.rows_affected() > 0)
-}
-
-/// What writing one conversation found.
-struct WrittenConversation {
-    id: Uuid,
-    standing: Standing,
-    /// Whether the row changed its content, or got a version that no archive had shown.
-    new_version: bool,
-}
-
-/// Writes the shared conversation row, unless the provider changed its content later, and records
-/// the version this export presented (XR-021 CONTRACTS.md R4-03 rules 1 and 2).
-///
-/// The parser stamp changes with the content only, so a newer parser that reads identical content
-/// leaves the published content digest stable.
-async fn write_conversation(
-    tx: &mut Tx<'_>,
-    record: &ExportRecord,
-    parsed: &crate::Conversation,
-    digest: &str,
-) -> Result<WrittenConversation, ReparseError> {
-    let standing = entity_versions::standing(
-        tx,
-        (record.account_id, record.export_id),
-        (entity_versions::CONVERSATION, &parsed.external_id),
-        parsed.updated_at.as_deref(),
-        &parsed.parser,
-    )
-    .await?;
-    let (shown, known) = known_version(tx, record.account_id, &parsed.external_id, digest).await?;
-    let (id, new_version) = match standing {
-        Standing::Current => (write_current(tx, record, parsed, digest).await?, !shown),
-        Standing::Past(id) => (id, !known),
-        Standing::Repeated(id) => {
-            return Ok(WrittenConversation {
-                id,
-                standing,
-                new_version: false,
-            });
-        }
-    };
-    entity_versions::present(
-        tx,
-        record.export_id,
-        entity_versions::CONVERSATION,
-        id,
-        (digest, serde_json::to_string(parsed)?),
-        &[],
-    )
-    .await?;
-    Ok(WrittenConversation {
-        id,
-        standing,
-        new_version,
-    })
-}
-
-/// Whether the conversation row holds the version `digest` now, and whether any archive showed it.
-async fn known_version(
-    tx: &mut Tx<'_>,
-    account_id: Uuid,
-    external_id: &str,
-    digest: &str,
-) -> Result<(bool, bool), sqlx::Error> {
-    let found: Option<(bool, bool)> = sqlx::query_as(
-        "select c.content_digest is not distinct from $3,
-                exists (select 1 from claude_archive.entity_versions v
-                        where v.entity_kind = 'conversation' and v.entity_id = c.conversation_id
-                          and v.content_digest = $3)
-         from claude_archive.conversations c
-         where c.account_id = $1 and c.external_conversation_id = $2",
-    )
-    .bind(account_id)
-    .bind(external_id)
-    .bind(digest)
-    .fetch_optional(&mut **tx)
-    .await?;
-    Ok(found.unwrap_or_default())
-}
-
-async fn write_current(
-    tx: &mut Tx<'_>,
-    record: &ExportRecord,
-    parsed: &crate::Conversation,
-    digest: &str,
-) -> Result<Uuid, sqlx::Error> {
-    let project_id: Option<Uuid> = match parsed.project_external_id.as_deref() {
-        Some(external) => sqlx::query_scalar("select project_id from claude_archive.projects where account_id=$1 and external_project_id=$2")
-            .bind(record.account_id).bind(external).fetch_optional(&mut **tx).await?,
-        None => None,
-    };
-    let created = provider_instant_text(parsed.created_at.as_deref());
-    let updated = provider_instant_text(parsed.updated_at.as_deref());
-    sqlx::query_scalar("insert into claude_archive.conversations (conversation_id,account_id,external_conversation_id,project_id,title,upstream_state,provider_created_at,parser_name,parser_version,content_digest,external_project_id,provider_updated_at,listed_at) values ($1,$2,$3,$4,$5,'present',$6::timestamptz,$7,$8,$9,$10,$11::timestamptz,coalesce($6::timestamptz,now())) on conflict (account_id,external_conversation_id) do update set title=excluded.title,project_id=excluded.project_id,provider_created_at=excluded.provider_created_at,parser_name=case when claude_archive.conversations.content_digest is distinct from excluded.content_digest then excluded.parser_name else claude_archive.conversations.parser_name end,parser_version=case when claude_archive.conversations.content_digest is distinct from excluded.content_digest then excluded.parser_version else claude_archive.conversations.parser_version end,content_digest=excluded.content_digest,external_project_id=excluded.external_project_id,provider_updated_at=excluded.provider_updated_at,last_seen_at=now() returning conversation_id")
-        .bind(Uuid::now_v7()).bind(record.account_id).bind(&parsed.external_id).bind(project_id).bind(&parsed.title)
-        .bind(created).bind(&parsed.parser.parser_identifier).bind(&parsed.parser.parser_version).bind(digest)
-        .bind(&parsed.project_external_id).bind(updated)
-        .fetch_one(&mut **tx).await
 }
 
 /// The report with which the target parser read this archive first.

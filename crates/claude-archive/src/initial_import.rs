@@ -345,7 +345,7 @@ impl InitialImportWorker {
         register_blobs(&mut tx, &self.blobs, prepared).await?;
         record_evidence(&mut tx, prepared.record.export_id, &prepared.evidence_ref).await?;
         let mut released = std::collections::BTreeSet::new();
-        let repeated = persist_initial_projection(
+        let conversations = persist_initial_projection(
             &mut tx,
             &prepared.record,
             &prepared.knowledge_outcomes,
@@ -356,7 +356,7 @@ impl InitialImportWorker {
             &mut tx,
             &prepared.record,
             &prepared.artifacts,
-            &repeated,
+            &conversations,
             &mut released,
         )
         .await?;

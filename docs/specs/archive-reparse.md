@@ -34,7 +34,8 @@ the exact effect first and converges when it is repeated.
   database refuses is counted as unreadable, as in an import.
 - A record with the content that this archive showed before writes nothing and keeps its parser stamp.
 - What only this archive has is corrected also when it is history. What another archive has too follows the current
-  content.
+  content. The new reading replaces the version of this archive, and the current content is then looked for among all
+  archives, so a corrected time can make another archive the current one.
 - A document keeps its stored bytes when the newer reading has none.
 - A blob that a corrected row named is erased after the commit, unless another row names it.
 - A conversation whose current content the provider changed later stays as it is, and the new reading is kept as
@@ -50,8 +51,10 @@ the exact effect first and converges when it is repeated.
 
 A record that the newer parser does not produce is reported as `proposed_removal` with a
 `coverage_omission` warning, and the completeness is then at most `structurally_partial`. It stays, and no tombstone is
-sent. A version of an Artifact that is no longer read goes before the others, so it is not the latest one. Only
+sent. A message that is no longer read stays in the version of its conversation, which gives the same warning with the
+id of the conversation. A version of an Artifact that is no longer read goes before the others, so it is not the latest one. Only
 [privacy deletion](privacy-deletion.md) erases locally.
 
 Tests: `crates/claude-archive/tests/reparse.rs`, `crates/claude-archive/tests/reparse_everything.rs`,
+`crates/claude-archive/tests/one_rule.rs`,
 `crates/claude-archive/tests/artifact_text.rs`, `crates/claude-archive/tests/message_text.rs`, `services/claude-archive/tests/reparse_command.rs`.
