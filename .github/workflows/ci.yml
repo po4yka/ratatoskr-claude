@@ -161,3 +161,113 @@ jobs:
         with:
           tool: cargo-deny
       - run: cargo deny --locked check
+
+  # The binary that the Raspberry Pi runs, built as it is published and started once on the machine
+  # it is built for. `release-artifact` waits for this job.
+  artifact:
+    name: linux/arm64 artifact
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image
+        run: |
+          docker build \
+            --build-arg RATATOSKR_GIT_SHA="$GITHUB_SHA" \
+            --tag ratatoskr-claude:ci .
+
+      # The deployable set, exactly. `export` is the stage that the reusable-release-artifact
+      # workflow of `ratatoskr-workspace` publishes; its check refuses a binary that no unit starts
+      # as firmly as a missing one.
+      - name: The export stage holds exactly the archive service, for aarch64
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --target export \
+            --build-arg RATATOSKR_GIT_SHA="$GITHUB_SHA" \
+            --output "type=local,dest=$RUNNER_TEMP/export" .
+          actual=$(ls -A "$RUNNER_TEMP/export")
+          if [ "$actual" != "ratatoskr-claude-archive" ]; then
+            echo "::error::the export stage holds '$actual', expected 'ratatoskr-claude-archive'"
+            exit 1
+          fi
+          kind=$(file "$RUNNER_TEMP/export/ratatoskr-claude-archive")
+          echo "$kind"
+          case "$kind" in
+            *"ARM aarch64"*) ;;
+            *) echo "::error::the binary is not for aarch64"; exit 1 ;;
+          esac
+
+      # Start, ready, SIGTERM, exit 0, against the real artifact. The database is prepared as on the
+      # host, with `deploy/postgres/role.sql`, and the service applies its own `schema.sql` as that
+      # role. Without an event bus the service becomes ready and publishes nothing, so no broker is
+      # needed; the gate tests the bus. `--network host`, so every address is 127.0.0.1 as in the unit.
+      - name: The artifact serves and stops cleanly
+        run: |
+          set -euo pipefail
+          docker run -d --name smoke-db --network host \
+            -e POSTGRES_PASSWORD=smoke -e POSTGRES_DB=ratatoskr \
+            -e POSTGRES_INITDB_ARGS="--locale-provider=icu --icu-locale=und-x-icu --encoding=UTF8" \
+            postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+          # Over TCP: the server that the image starts for its own setup listens on the socket only.
+          for _ in $(seq 1 60); do
+            if docker exec smoke-db pg_isready -h 127.0.0.1 -U postgres -d ratatoskr >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec -i smoke-db psql -v ON_ERROR_STOP=1 -q -U postgres < deploy/postgres/role.sql
+          docker exec smoke-db psql -v ON_ERROR_STOP=1 -q -U postgres \
+            -c "alter role ratatoskr_claude password 'smoke'"
+
+          settings=(
+            -e RATATOSKR__ADMIN__LISTEN_ADDRESS=127.0.0.1:9086
+            -e RATATOSKR__RECEIPT__LISTEN_ADDRESS=127.0.0.1:8097
+            -e RATATOSKR__STORAGE__DATABASE_URL=postgres://ratatoskr_claude:smoke@127.0.0.1:5432/ratatoskr
+            -e RATATOSKR__STORAGE__BLOB_ROOT=/blobs
+          )
+          docker run --rm --network host "${settings[@]}" ratatoskr-claude:ci check-config
+          docker run -d --name smoke --network host --tmpfs /blobs:mode=1777 \
+            "${settings[@]}" ratatoskr-claude:ci
+          ready=no
+          for _ in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:9086/health/ready >/dev/null; then ready=yes; break; fi
+            sleep 1
+          done
+          if [ "$ready" != yes ]; then
+            docker logs smoke >&2
+            echo "::error::the archive service did not report ready within 60 s"
+            exit 1
+          fi
+          version=$(curl -sf http://127.0.0.1:9086/version)
+          case "$version" in
+            *"$GITHUB_SHA"*) ;;
+            *) echo "::error::/version does not name the commit: $version"; exit 1 ;;
+          esac
+          # The unit gives the process 35 seconds to stop.
+          docker stop -t 35 smoke
+          code=$(docker inspect -f '{{.State.ExitCode}}' smoke)
+          if [ "$code" != 0 ]; then
+            docker logs smoke >&2
+            echo "::error::the archive service exited $code after SIGTERM"
+            exit 1
+          fi
+          docker rm -f smoke smoke-db
+
+  # The artifact of this commit, published only after the gate and the arm64 smoke test passed on
+  # it: `ghcr.io/po4yka/ratatoskr-claude:sha-<commit>` with SHA256SUMS, an SPDX SBOM and a
+  # build-provenance attestation. The steps live once, in ratatoskr-workspace
+  # (`docs/specs/release-artifacts.md`). A tag that already exists is never moved.
+  release-artifact:
+    needs: [gate, artifact]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write      # push to ghcr.io
+      id-token: write      # the OIDC token the attestation is signed with
+      attestations: write  # record the attestation against this repository
+    uses: po4yka/ratatoskr-workspace/.github/workflows/reusable-release-artifact.yml@42353aa155bf415d51dce8a94a2b55ecb5d5a05c # zizmor: ignore[stale-action-refs,ref-version-mismatch]

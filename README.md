@@ -396,4 +396,15 @@ A deletion also asks Edge to erase the stream copy of the published facts it rem
 
 `deploy/systemd/ratatoskr-claude.service` is the unit, `deploy/systemd/claude.conf.example` its configuration and `deploy/sysusers.d/ratatoskr-claude.conf` its user ([spec](docs/specs/service-runtime.md)).
 
+CI publishes the binary for the Raspberry Pi as `ghcr.io/po4yka/ratatoskr-claude:sha-<full commit SHA>` for each commit on `main`. Nothing on the host builds it. To check an artifact before you install it:
+
+```bash
+commit=<full commit SHA>
+gh attestation verify "oci://ghcr.io/po4yka/ratatoskr-claude:sha-$commit" \
+  --repo po4yka/ratatoskr-claude --source-digest "$commit" \
+  --signer-workflow po4yka/ratatoskr-workspace/.github/workflows/reusable-release-artifact.yml
+oras pull "ghcr.io/po4yka/ratatoskr-claude:sha-$commit" --output artifact
+(cd artifact && sha256sum --check SHA256SUMS)
+```
+
 The service connects as the PostgreSQL role `ratatoskr_claude` to the shared `ratatoskr` database on port 5432 and applies `schema.sql` itself at startup, which creates the `claude_archive` schema. Provision in this order: Platform's `deploy/postgres/01-database-and-roles.sql`, the first Edge start, Platform's `02-grants.sql`, then `deploy/postgres/role.sql` of this repository before the first start of this service, run by a PostgreSQL administrator, followed by `\password ratatoskr_claude` and the same password in `RATATOSKR__STORAGE__DATABASE_URL`. The role has no privilege beyond `connect` and `create` on the database; nothing is seeded by hand, because the first receipt from a mapped Platform user creates the archive account. The event bus identity is the `CLAUDE` stanza of Platform's `deploy/nats/ratatoskr.conf`; its seed is installed at `/etc/ratatoskr/claude.nkey` and is read when the service opens a broker connection: the relay takes a rotated seed after the next failed publish pass, and the consumers take it at the next restart of the process. The stanza lets the identity subscribe only to `_INBOX_claude.>`, so reload NATS and deploy the services of one snapshot together.
