@@ -51,11 +51,34 @@ Nothing ends a run as `quarantined` today.
   once. The ended run and the reports of its operations stay as they are.
 - Operations that wait for the same archive share one new run. An operation that is delivered twice counts once, and one
   that already has its result causes nothing.
-- As with every import, the content of the archive that is imported last is the current content of a project or
-  conversation, also when another archive arrived in between. Records that only the other archive has stay.
+- Which content is current afterwards does not depend on the order of the archives: see the next section.
 - While an unfinished [privacy deletion](privacy-deletion.md) removes the archive, there is no new run and the operation
   is reported `failed`.
 - A receipt without a Platform operation starts no new run.
 
-Tests: `crates/claude-archive/tests/import_state.rs`, `crates/claude-archive/tests/import_again.rs`, `crates/claude-archive/tests/import_failure.rs`,
+## Which content is current
+
+Several archives can hold one project or conversation. The content that the provider changed last is the current one,
+by the `updated_at` of the record. The rule is the same for an import, a [reparse](archive-reparse.md) and the content
+that a [privacy deletion](privacy-deletion.md) leaves.
+
+- A record whose `updated_at` is earlier than that of the current content is history. The archive is recorded as having
+  shown it, with a snapshot of its version. The title, the project, the instructions, the stored messages with their
+  parents and parts, and the name of a stored project document stay as they are.
+- With equal times, or when one side has no readable time, the content that is written last is the current one. The
+  synthetic schema has no `updated_at`, so this always holds for it.
+- What only the older archive has still arrives: a project, a conversation, a message, a project document, and the bytes
+  of a document that was only a reference. Such a message keeps its own parent.
+- An Artifact and a project document have no time of a change. An Artifact follows its conversation: versions that only
+  the older archive has go before the stored ones, so the latest version stays the latest.
+- Knowledge gets a fact only when the current record changed. A record that became history alone causes none. When the
+  older archive adds a message, the conversation is announced again with its current title and that message.
+- The operation ends with the result of its import in every case.
+- An archive is not older than itself. When it holds a record twice, the later `updated_at` counts and the other one
+  leaves no snapshot. When a newer parser reads an earlier time in the only archive that showed the current content,
+  the new reading replaces the old one.
+- The archive keeps no list of what was deleted. An archive that is sent after a privacy deletion and holds a deleted
+  record brings it back.
+
+Tests: `crates/claude-archive/tests/newer_content.rs`, `crates/claude-archive/tests/import_state.rs`, `crates/claude-archive/tests/import_again.rs`, `crates/claude-archive/tests/import_failure.rs`,
 `crates/claude-archive/tests/claude_export_import.rs`, `services/claude-archive/tests/boot.rs`.

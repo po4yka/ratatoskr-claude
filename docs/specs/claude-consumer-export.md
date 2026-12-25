@@ -1,6 +1,6 @@
 # Claude consumer export
 
-How the official export of a claude.ai account is read: parser `claude-consumer-export` version `2026-12-24`,
+How the official export of a claude.ai account is read: parser `claude-consumer-export` version `2026-12-25`,
 schema identifier `claude-consumer-export`, acquisition mode `consumer_export`.
 
 The shape comes from public descriptions, which
@@ -70,7 +70,7 @@ sender than `human` and `assistant` as `unknown`.
 
 A part that is not prose keeps the whole block as the provider wrote it.
 
-**Project.** `uuid`, `name`, `description`, `prompt_template` as the instructions, and each entry of `docs` as a
+**Project.** `uuid`, `name`, `description`, `updated_at`, `prompt_template` as the instructions, and each entry of `docs` as a
 knowledge file of type `text/plain`.
 
 **Times.** Every RFC 3339 form is read, with any fraction and offset. Another value is left out and counted in
@@ -82,7 +82,7 @@ knowledge file of type `text/plain`.
 These fields are known and stay in the raw archive only: `summary`, `account`, `settings`, `is_starred`,
 `current_leaf_message_uuid`, `conversation_id`, `model` and `workspace_id` of a conversation; `updated_at`,
 `index`, `truncated` and `sync_sources` of a message; the times of a block; `is_private`,
-`is_starter_project`, `creator` and the times of a project. A field in no list is kept with its value and
+`is_starter_project`, `creator` and `created_at` of a project. A field in no list is kept with its value and
 counted in `unknown_variants`.
 
 ## Artifacts
@@ -97,7 +97,8 @@ counted in `unknown_variants`.
   That is the case when `old_str` is missing or stands more than once, or when the version before it has no
   text.
 - The id of a version is the message id and the position of the block, so a later export finds the same version
-  again. Versions are numbered in the order of the export, and new ones follow the stored ones.
+  again. Versions are numbered in the order of the export, and new ones follow the stored ones. From an archive
+  that is [older than the stored content](import-state.md#which-content-is-current) they go before them.
 
 ## Parts
 

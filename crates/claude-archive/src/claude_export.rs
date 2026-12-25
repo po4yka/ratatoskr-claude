@@ -28,7 +28,7 @@ pub(crate) use manifest::ListedPart;
 /// The schema and the parser share one name: the export itself names neither.
 pub(crate) const SCHEMA_IDENTIFIER: &str = "claude-consumer-export";
 const PARSER_IDENTIFIER: &str = "claude-consumer-export";
-const PARSER_VERSION: &str = "2026-12-24";
+const PARSER_VERSION: &str = "2026-12-25";
 /// What the first message of a conversation names as its parent.
 const ROOT_PARENT: &str = "00000000-0000-4000-8000-000000000000";
 
@@ -471,10 +471,17 @@ fn project(mut object: Map<String, Value>, fragment: &mut Fragment) -> Option<()
     }
     let name = string(&mut object, "name").unwrap_or_default();
     let description = string(&mut object, "description");
+    let updated_at = string(&mut object, "updated_at");
     let mut unknown_fields = unknown(
         &mut object,
         PROJECT_FIELDS,
-        &["name", "description", "prompt_template", "docs"],
+        &[
+            "name",
+            "description",
+            "prompt_template",
+            "updated_at",
+            "docs",
+        ],
         "",
     );
     unknown_fields.append(&mut unknown_documents);
@@ -482,6 +489,7 @@ fn project(mut object: Map<String, Value>, fragment: &mut Fragment) -> Option<()
         external_id,
         name,
         description,
+        updated_at,
         parser: stamp(),
         unknown_fields,
     });

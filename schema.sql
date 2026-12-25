@@ -181,6 +181,7 @@ create table claude_archive.projects (
     upstream_state        text        not null,
     local_backup_status   text        not null default 'reference_only',
     content_digest        text,
+    provider_updated_at   timestamptz,
     created_at            timestamptz not null default now(),
     updated_at            timestamptz not null default now(),
     constraint projects_parser_stamp_check
@@ -200,8 +201,8 @@ comment on column claude_archive.projects.instructions_blob_ref is
 comment on column claude_archive.projects.local_backup_status is
     'Evidence-derived local preservation result, independent of authorization or connectivity.';
 comment on column claude_archive.projects.content_digest is
-    'Digest of the content the row holds now, the newest version imported. entity_versions keeps the '
-    'version each retained export presented (XR-021 CONTRACTS.md R4-03).';
+    'Digest of the content the row holds now, the version the provider changed last. '
+    'entity_versions keeps the version each retained export presented (XR-021 CONTRACTS.md R4-03).';
 comment on column claude_archive.projects.parser_name is
     'Parser release that last wrote this row; null when the row did not come from a parser. A reparse that reads '
     'unchanged content leaves the stamp alone, so the published content digest stays stable.';
@@ -282,8 +283,8 @@ comment on column claude_archive.conversations.external_project_id is
 comment on column claude_archive.conversations.local_backup_status is
     'Evidence-derived local preservation result, independent of authorization or connectivity.';
 comment on column claude_archive.conversations.content_digest is
-    'Digest of the content the row holds now, the newest version imported. entity_versions keeps the '
-    'version each retained export presented (XR-021 CONTRACTS.md R4-03).';
+    'Digest of the content the row holds now, the version the provider changed last. '
+    'entity_versions keeps the version each retained export presented (XR-021 CONTRACTS.md R4-03).';
 
 comment on column claude_archive.conversations.listed_at is
     'The place of the conversation in the listing of its owner: the provider creation time at the '

@@ -1,25 +1,27 @@
 //! Puts the records a deletion keeps back to what the retained exports hold (XR-021 CONTRACTS.md
 //! R4-03).
 //!
-//! A project or conversation is one shared row that carries the content of the export imported
-//! last, and a conversation's content parts keep the first part written at each index. Deleting
+//! A project or conversation is one shared row that carries the content the provider changed last,
+//! and a conversation's content parts keep the first part written at each index. Deleting
 //! the export that wrote some of that content must not leave the content behind in the row, the
 //! part history, the snapshots or the fact announced for the survivor. Each export names the
 //! digest of the version it presented, so a record is stale exactly when its row holds content no
 //! retained export presented. It is then rebuilt from the versions the retained exports name,
-//! oldest export first, so the row ends as the newest retained export left it. The part history
+//! in the order they were received, and the later provider time decides which one the row shows. The part history
 //! is written again with the importer's own rule, which makes the result equal to an import of
 //! only the retained exports. A conversation the deleted exports also observed is rebuilt even
 //! when its row is current, because the part history is append-only: an export that is not
 //! cumulative leaves the row current and the history holding text only the deleted export wrote.
+
+use std::collections::HashSet;
 
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use super::PrivacyDeletionExecutionError;
 use crate::Conversation;
-use crate::entity_versions::{CONVERSATION, PROJECT, ProjectVersion};
-use crate::provider_time::provider_instant_text;
+use crate::entity_versions::{CONVERSATION, PROJECT, ProjectVersion, is_older};
+use crate::provider_time::{provider_instant, provider_instant_text};
 use crate::reparse::persist_messages;
 
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -50,9 +52,7 @@ pub(super) async fn restore_retained_versions(
     .await?;
     for id in stale(tx, PROJECT, accounts).await? {
         let held = retained_versions(tx, PROJECT, id).await?;
-        if let Some(newest) = held.last() {
-            restore_project(tx, id, newest).await?;
-        }
+        restore_project(tx, id, &held).await?;
     }
     let mut conversations = stale(tx, CONVERSATION, accounts).await?;
     conversations.extend(survivors(tx, request_id).await?);
@@ -150,17 +150,30 @@ async fn retained_versions(
     .await
 }
 
-/// A project holds one state, so it takes the newest retained version.
+/// A project holds one state, so it takes the retained version the provider changed last.
 async fn restore_project(
     tx: &mut Tx<'_>,
     id: Uuid,
-    (_, digest, snapshot): &Held,
+    held: &[Held],
 ) -> Result<(), PrivacyDeletionExecutionError> {
-    let version: ProjectVersion = serde_json::from_value(snapshot.clone())?;
+    let mut current: Option<(&str, ProjectVersion)> = None;
+    for (_, digest, snapshot) in held {
+        let version: ProjectVersion = serde_json::from_value(snapshot.clone())?;
+        let past = current.as_ref().is_some_and(|(_, current)| {
+            changed_before(version.updated_at.as_deref(), current.updated_at.as_deref())
+        });
+        if !past {
+            current = Some((digest, version));
+        }
+    }
+    let Some((digest, version)) = current else {
+        return Ok(());
+    };
     sqlx::query(
         "update claude_archive.projects
          set title = $2, description = $3, instructions = $4, parser_name = $5,
-             parser_version = $6, content_digest = $7, updated_at = now()
+             parser_version = $6, content_digest = $7, updated_at = now(),
+             provider_updated_at = $8::timestamptz
          where project_id = $1",
     )
     .bind(id)
@@ -170,23 +183,33 @@ async fn restore_project(
     .bind(&version.parser_name)
     .bind(&version.parser_version)
     .bind(digest)
+    .bind(provider_instant_text(version.updated_at.as_deref()))
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
+/// Whether the provider wrote `time` before `other`.
+fn changed_before(time: Option<&str>, other: Option<&str>) -> bool {
+    is_older(
+        time.and_then(provider_instant),
+        other.and_then(provider_instant),
+    )
+}
+
 /// A conversation's content parts are a history, so they are written again from the retained
-/// versions in the order the exports arrived, and the header ends as the newest one left it.
+/// versions in the order the exports arrived, with the rule of the importer: a version that the
+/// provider changed before the current one adds only the messages that are missing.
 async fn restore_conversation(
     tx: &mut Tx<'_>,
     id: Uuid,
     held: &[Held],
 ) -> Result<(), PrivacyDeletionExecutionError> {
-    let Some((_, digest, snapshot)) = held.last() else {
+    if held.is_empty() {
         // No retained export names a stored version, so there is nothing to rebuild from and
         // the row keeps what it holds.
         return Ok(());
-    };
+    }
     sqlx::query(
         "delete from claude_archive.content_parts
          where message_id in (select message_id from claude_archive.messages
@@ -196,15 +219,36 @@ async fn restore_conversation(
     .execute(&mut **tx)
     .await?;
     let mut previous: Option<&str> = None;
+    let mut current: Option<(&str, Conversation)> = None;
+    let mut written = HashSet::new();
     for (export_id, digest, snapshot) in held {
         if previous == Some(digest.as_str()) {
             continue;
         }
         previous = Some(digest.as_str());
         let conversation: Conversation = serde_json::from_value(snapshot.clone())?;
-        persist_messages(tx, *export_id, id, &conversation).await?;
+        let past = current.as_ref().is_some_and(|(_, current)| {
+            changed_before(
+                conversation.updated_at.as_deref(),
+                current.updated_at.as_deref(),
+            )
+        });
+        let none = HashSet::new();
+        let kept = if past { &written } else { &none };
+        persist_messages(tx, *export_id, id, &conversation, kept).await?;
+        written.extend(
+            conversation
+                .messages
+                .iter()
+                .map(|message| message.external_id.clone()),
+        );
+        if !past {
+            current = Some((digest, conversation));
+        }
     }
-    let newest: Conversation = serde_json::from_value(snapshot.clone())?;
+    let Some((digest, newest)) = current else {
+        return Ok(());
+    };
     let created = provider_instant_text(newest.created_at.as_deref());
     let updated = provider_instant_text(newest.updated_at.as_deref());
     sqlx::query(
