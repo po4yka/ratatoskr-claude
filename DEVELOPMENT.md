@@ -105,7 +105,7 @@ mapping emits no fact. The owner of a deletion tombstone is not read from it: it
 `claude_archive.announced_subjects` recorded when the subject was announced (XR-021 CONTRACTS.md R5-06). The mapping is also the receipt's authentication: the first receipt from a mapped user creates the
 archive account row in its own transaction (`platform-account:<account uuid>` as the external id), so nothing is inserted
 by hand, and a Platform user outside the mapping is refused with 403, which Edge relays as a refusal of that user and not
-of the device. A tenant-token receipt (the library entry points) still requires an existing account or organization.
+of the session or device. The device claim is optional, because an upload in the web client has no device. A tenant-token receipt (the library entry points) still requires an existing account or organization.
 Every refused receipt is logged at WARN with a closed `class` (`unauthenticated`, `unmapped_account`, `invalid_request`,
 `payload_too_large`, `method_not_allowed`) and the operation id, never an archive path, name or content.
 

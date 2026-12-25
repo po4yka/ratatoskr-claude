@@ -30,8 +30,6 @@ pub enum AcquisitionMode {
     ComplianceApi,
     /// A conversation captured manually by its owner.
     ManualConversationCapture,
-    /// Data brought in from a predecessor system.
-    LegacyImport,
 }
 
 impl AcquisitionMode {
@@ -43,7 +41,6 @@ impl AcquisitionMode {
             Self::OrganizationExport => "organization_export",
             Self::ComplianceApi => "compliance_api",
             Self::ManualConversationCapture => "manual_conversation_capture",
-            Self::LegacyImport => "legacy_import",
         }
     }
 
@@ -55,7 +52,6 @@ impl AcquisitionMode {
             "organization_export" => Self::OrganizationExport,
             "compliance_api" => Self::ComplianceApi,
             "manual_conversation_capture" => Self::ManualConversationCapture,
-            "legacy_import" => Self::LegacyImport,
             _ => return None,
         };
         Some(mode)

@@ -34,6 +34,7 @@ It is not an Anthropic inference gateway and does not treat the Messages API as 
 ```mermaid
 flowchart LR
     ExportAgent[ratatoskr-export-agent]
+    Browser[Web client in a browser session]
     Platform[ratatoskr-platform]
     Compliance[Authorized Claude Compliance source]
     Bus[(NATS JetStream)]
@@ -44,6 +45,7 @@ flowchart LR
     GitHub[ratatoskr-github / vault]
 
     ExportAgent --> Platform
+    Browser --> Platform
     Platform --> Bus
     Compliance --> Claude
     Bus --> Claude
@@ -133,19 +135,18 @@ ConsumerExport
 OrganizationExport
 ComplianceApi
 ManualConversationCapture
-LegacyImport
 ```
 
 Every observation retains its acquisition mode, source snapshot, parser version, and provider record location.
 
 ### 5.1. Personal export
 
-For personal accounts, the supported path is an official user-requested archive delivered through Export Agent or explicit upload.
+For personal accounts, the supported path is an official user-requested archive that the user sends with Export Agent or uploads in a browser session of the web client.
 
 ```text
 request Claude export
 -> download archive
--> Export Agent hashes and uploads
+-> Export Agent or the web client uploads through Edge
 -> Claude service stores immutable archive
 -> versioned parser imports snapshot
 ```
@@ -717,7 +718,7 @@ Use synthetic fixtures checked into Git. Real personal/organization exports rema
 
 ### Planned workspace end-to-end
 
-- Export Agent upload and operation progress;
+- upload by Export Agent and by the web client, and operation progress;
 - raw-first import and completeness report;
 - project knowledge and Artifact viewer;
 - Knowledge indexing/search;
@@ -745,25 +746,11 @@ Dependencies:
 - NATS JetStream;
 - BlobStore;
 - optional Compliance API credential;
-- Platform registered-device upload flow.
+- Platform upload flow, for a registered device and for a browser session of the user.
 
 No browser, Claude session cookie, Anthropic inference credential, Git CLI, or direct Knowledge database access is required.
 
-## 29. Migration architecture
-
-Legacy Claude captures/imports use `LegacyImport` provenance.
-
-1. Preserve original files and metadata.
-2. Store legacy raw artifacts.
-3. Map known conversations/messages without inventing projects or Artifact versions.
-4. Preserve unknown structures.
-5. Import first official export.
-6. Reconcile stable IDs, content hashes, and external references.
-7. Build completeness report.
-8. Index through Knowledge.
-9. Keep legacy and official evidence separately traceable.
-
-## 30. Architectural invariants
+## 29. Architectural invariants
 
 1. The service archives Claude product data, not Anthropic Messages API state.
 2. Official exports are immutable raw evidence stored before parsing.
@@ -783,7 +770,7 @@ Legacy Claude captures/imports use `LegacyImport` provenance.
 16. Delivery is at-least-once and handlers are idempotent.
 17. Portable exports are local recovery formats, not claimed provider imports.
 
-## 31. Evolution
+## 30. Evolution
 
 Initial milestones:
 
@@ -792,7 +779,7 @@ Initial milestones:
 3. Conversation graph, content parts, and attachments.
 4. Projects, instructions, project knowledge, and completeness.
 5. Artifacts and version preservation with safe preview policy.
-6. Platform/Export Agent integration.
+6. Platform, Export Agent and web client integration.
 7. Knowledge indexing and local viewer.
 8. Portable Markdown/JSON export.
 9. Optional Compliance adapter and export reconciliation.
