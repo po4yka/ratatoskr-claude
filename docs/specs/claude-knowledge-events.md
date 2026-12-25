@@ -27,6 +27,10 @@ stops the publisher and the process.
 - The owner is the Platform user of the archive account. An account without a mapping emits no fact.
 - Every subject fact carries the export digest and the parser name and version, and references instead of raw
   archive bytes.
+- A project fact carries the description and the instructions of the project. A control character becomes a space as in
+  prose. The contract has one text of at most 65536 bytes for each, so a longer one is cut after the last white space that
+  fits, or at a character when it has none. The fact does not say that a text was cut. The archive keeps the whole text.
+  An empty text is left out.
 - A conversation fact carries the whole prose of its messages. A control character that the contract refuses, so each one
   except a tab or a line break, becomes a space. The archive keeps the text as it came.
 - One `text` or `markdown` part holds at most 65536 bytes. Longer prose goes out as consecutive parts of the same kind,
@@ -62,7 +66,7 @@ stops the publisher and the process.
   fact again.
 - An import fact announced again after a reparse carries the completeness report of that reparse. A reparse that changed
   no record announces it only when the completeness or the gaps differ from the last one.
-- A conversation or Artifact fact whose envelope is larger than `RATATOSKR__RECEIPT__MAX_EVENT_BYTES` (default
+- A project, conversation or Artifact fact whose envelope is larger than `RATATOSKR__RECEIPT__MAX_EVENT_BYTES` (default
   8000000, range 65536 to 8388608) is not enqueued. The operation report then warns
   `ai_archive.facts.too_large`.
 
@@ -134,6 +138,7 @@ Planned: the store for these links exists, but the process does not consume the 
 Tests: `crates/claude-archive/tests/events.rs`, `crates/claude-archive/tests/contract_projection.rs`,
 `crates/claude-archive/tests/projection_subjects.rs`, `crates/claude-archive/tests/attachment_facts.rs`,
 `crates/claude-archive/tests/message_text_facts.rs`,
+`crates/claude-archive/tests/project_text_facts.rs`,
 `crates/claude-archive/tests/artifact_identity.rs`,
 `crates/claude-archive/tests/operation_outbox.rs`, `crates/claude-archive/tests/pump_health.rs`,
 `crates/claude-archive/tests/inbox_prefix.rs`, `crates/claude-archive/tests/stream_sequence.rs`,

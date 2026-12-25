@@ -2,7 +2,7 @@
 //! whether each record is a new fact, a changed fact or nothing.
 
 use super::attachments;
-use super::messages::load_messages;
+use super::messages::{field_text, load_messages};
 use super::*;
 
 pub(super) const CONVERSATION_ADDED: &str = "ai_archive.conversation.added.v1";
@@ -106,12 +106,8 @@ pub(super) async fn load_projects(
                 provider: provider.clone(),
                 external_project_id: EntityLocalId::parse(&external).ok(),
                 title,
-                description: description
-                    .as_deref()
-                    .and_then(|value| AiText::parse(value).ok()),
-                instructions: instructions
-                    .as_deref()
-                    .and_then(|value| AiText::parse(value).ok()),
+                description: description.as_deref().and_then(field_text),
+                instructions: instructions.as_deref().and_then(field_text),
                 provider_created_at: None,
                 provider_updated_at: None,
                 parser_name: stamp.0.clone(),
