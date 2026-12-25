@@ -5,6 +5,7 @@ use std::sync::Arc;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+mod again;
 mod report;
 mod stream;
 
@@ -22,7 +23,7 @@ use crate::{
 pub(crate) use report::report_cancelled;
 use report::{
     ImportSummary, completeness_status, enqueue_reports, load_summary, lock_unreported,
-    mark_permanent_failure, report_failed_operations, report_operations, summary_from,
+    mark_permanent_failure, report_operations, summary_from,
 };
 
 /// What an import needs its parser to read.
@@ -115,7 +116,7 @@ impl InitialImportWorker {
             String,
         );
         if crate::operation_cancel::settle_next(&self.pool, &self.platform_users).await?
-            || crate::operation_cancel::restart_cancelled(&self.pool).await?
+            || again::import_again(&self.pool).await?
         {
             return Ok(1);
         }
@@ -126,7 +127,7 @@ impl InitialImportWorker {
              where (r.state in ('received','stored','inspecting','schema_detected','extracting',
                                 'staging','validating','reconciling','publishing')
                     and (r.next_attempt_at is null or r.next_attempt_at<=now()))
-                or (r.state in ('completed','partial','failed') and exists (
+                or (r.state in ('completed','partial') and exists (
                     select 1 from claude_archive.platform_operation_imports p
                     where p.import_run_id=r.run_id and p.reported_at is null))
              order by coalesce(r.next_attempt_at,r.started_at),r.run_id limit 1",
@@ -147,12 +148,6 @@ impl InitialImportWorker {
         else {
             return Ok(0);
         };
-        if state == "failed" {
-            // A later upload of the same bytes bound its operation to this failed run: it ends
-            // `failed` now, with the report the first failure sent (CONTRACTS.md R3-04 rule 2).
-            report_failed_operations(&self.pool, run_id).await?;
-            return Ok(1);
-        }
         if matches!(state.as_str(), "completed" | "partial") {
             let summary = load_summary(&self.pool, run_id).await?;
             enqueue_reports(&self.pool, run_id, archive_id, summary).await?;

@@ -33,7 +33,9 @@ counted, where they land and what the caller is told. The caller is Platform, ov
 - **Stored:** one new export and exactly one import run, in state `received`.
 - **Duplicate:** the same tenant already holds this digest. The outcome names the existing export, and no
   second export or object is written. A new Platform operation is still bound to the existing import and
-  gets its own result. After a [cancelled](import-cancel.md) import it gets a new run instead.
+  gets its own result. When that import ended without one it gets a
+  [new import](import-state.md#an-archive-that-is-sent-again) instead.
+- Bytes that were lost from the store are stored again by a duplicate.
 - Different bytes give a distinct export, and both stay readable.
 - For a Platform receipt, the raw evidence, the operation binding and the import work commit together. This
   is a checkpoint, not a result: it creates no terminal operation report, and a restart finds the same
