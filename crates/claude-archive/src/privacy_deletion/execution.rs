@@ -10,7 +10,7 @@ use super::{
     DeletionCompletionReport, FinalizationFault, PgPool, PrivacyDeletionExecutionError,
     PrivacyDeletionExecutor, ResolvedDeletionBlob, Uuid, lock_tenant,
 };
-use crate::blob_protocol::{blob_lock, close_erasure_gate, referenced_among};
+use crate::blob_protocol::{blob_lock, close_erasure_gate, erase_released, referenced_among};
 
 impl PrivacyDeletionExecutor {
     /// Creates an executor over the Claude Archive database.
@@ -75,7 +75,13 @@ impl PrivacyDeletionExecutor {
         }
 
         let evidence = self.store_evidence(request_id, blob_store).await?;
-        self.remove_rows(request_id, &evidence, fault).await?;
+        let removed = self.remove_rows(request_id, &evidence, fault).await;
+        if matches!(removed, Err(PrivacyDeletionExecutionError::PlanOutdated)) {
+            // The evidence counts the items of the refused inventory, and no row names it.
+            let unused = std::collections::BTreeSet::from([evidence.digest_hex]);
+            erase_released(&self.pool, blob_store, unused).await;
+        }
+        removed?;
         self.erase_bytes(request_id, blob_store, resolved_blobs)
             .await?;
         self.complete(request_id).await

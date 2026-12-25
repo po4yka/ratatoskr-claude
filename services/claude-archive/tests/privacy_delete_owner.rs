@@ -187,3 +187,79 @@ async fn a_mapping_change_between_plan_and_execute_changes_nothing() {
         "the tombstone names the owner the archive was announced under, not the later mapping"
     );
 }
+
+#[tokio::test]
+async fn an_export_that_arrives_after_the_plan_refuses_the_execute_until_a_new_plan() {
+    let db = TestDatabase::create().await.expect("a disposable database");
+    let root = temp_root("outdated-command");
+    let store = BlobStore::open(&root).expect("the blob store opens");
+    let archive = |bytes: &[u8]| {
+        let media_type = MediaType::parse("application/zip").expect("canonical media type");
+        store
+            .store(media_type, bytes)
+            .expect("the raw bytes are stored")
+    };
+    let account = seed_announced_account(&db, &archive(b"first raw archive")).await;
+    let database = database_url(db.name());
+    let tenant = account.to_string();
+    let plan = || {
+        let options = ["--request-key", "outdated-command", "--scope", "tenant"];
+        let arguments = [
+            &["privacy-delete", "plan", "--tenant", &tenant],
+            &options[..],
+        ]
+        .concat();
+        command(&database, &root, None, &arguments).1
+    };
+    let execute = |plan: &serde_json::Value| {
+        let request = plan
+            .get("request_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let options = ["--request-id", &request, "--confirm"];
+        let arguments = [
+            &["privacy-delete", "execute", "--tenant", &tenant],
+            &options[..],
+        ]
+        .concat();
+        command(&database, &root, None, &arguments)
+    };
+
+    let first = plan();
+    let second = archive(b"second raw archive");
+    sqlx::query(
+        "insert into claude_archive.exports
+         (export_id, ai_archive_id, account_ref, acquisition, archive_hash, blob_ref, byte_size,
+          received_at)
+         values ($1, $2, $3, 'consumer_export', decode($4, 'hex'), $5, $6, now())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(account)
+    .bind(&second.digest_hex)
+    .bind(format!("sha256/{}", second.digest_hex))
+    .bind(i64::try_from(second.length_bytes).expect("length fits"))
+    .execute(db.database.pool())
+    .await
+    .expect("the second export seeds");
+    let refused = execute(&first);
+    let left: i64 = sqlx::query_scalar("select count(*) from claude_archive.exports")
+        .fetch_one(db.database.pool())
+        .await
+        .expect("the exports are readable");
+    let renewed = plan();
+    let completed = execute(&renewed);
+    db.cleanup().await.expect("cleanup succeeds");
+    remove(&root);
+
+    assert_ne!(refused.0, 0);
+    assert_eq!(refused.1.get("error_code"), Some(&"plan_outdated".into()));
+    assert_eq!(left, 2, "nothing is removed");
+    assert_eq!(renewed.get("request_id"), first.get("request_id"));
+    assert_eq!(
+        (completed.0, completed.1.get("status")),
+        (0, Some(&"completed".into())),
+        "{completed:?}"
+    );
+}

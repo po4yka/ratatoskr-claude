@@ -14,16 +14,23 @@ use crate::{ContentPart, Conversation, Message};
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
-/// The provider ids of the messages a conversation holds.
+/// The provider ids of the messages a conversation holds. With `other_than`, only those that an
+/// export other than this one presented.
 pub(crate) async fn stored_messages(
     tx: &mut Tx<'_>,
     conversation_id: Uuid,
+    other_than: Option<Uuid>,
 ) -> Result<HashSet<String>, sqlx::Error> {
     let ids: Vec<String> = sqlx::query_scalar(
-        "select external_message_id from claude_archive.messages
-         where conversation_id = $1 and external_message_id is not null",
+        "select m.external_message_id from claude_archive.messages m
+         where m.conversation_id = $1 and m.external_message_id is not null
+           and ($2::uuid is null
+                or exists (select 1 from claude_archive.export_observations o
+                           where o.subject_kind = 'message' and o.subject_id = m.message_id
+                             and o.export_id <> $2))",
     )
     .bind(conversation_id)
+    .bind(other_than)
     .fetch_all(&mut **tx)
     .await?;
     Ok(ids.into_iter().collect())

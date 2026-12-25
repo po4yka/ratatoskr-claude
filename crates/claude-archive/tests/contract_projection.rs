@@ -615,18 +615,18 @@ async fn a_conversation_that_cannot_be_projected_is_named_as_a_gap_on_the_repars
             imported.account,
         )]),
     );
-    let changed = engine
+    let first = engine
         .plan(
             imported.account,
             imported.archive,
-            ParserIdentity::new(PARSER, "2026-09-02"),
+            ParserIdentity::new(PARSER, "2026-09-01"),
         )
         .await
-        .expect("the changed reparse is planned");
+        .expect("the first reparse is planned");
     engine
-        .apply(&changed)
+        .apply(&first)
         .await
-        .expect("the changed reparse applies");
+        .expect("the first reparse applies");
 
     let emitted = facts(&imported.db.database).await;
     publish_all(&imported.db.database).await;
@@ -634,7 +634,7 @@ async fn a_conversation_that_cannot_be_projected_is_named_as_a_gap_on_the_repars
         .plan(
             imported.account,
             imported.archive,
-            ParserIdentity::new(PARSER, "2026-09-01"),
+            ParserIdentity::new(PARSER, "2026-09-02"),
         )
         .await
         .expect("the next reparse is planned");

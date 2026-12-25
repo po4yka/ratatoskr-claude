@@ -10,9 +10,9 @@ use ratatoskr_claude_archive::portable_export::{
     PortableKnowledgeSource, PortableProject, PortableProvenance,
 };
 use ratatoskr_claude_archive::privacy_deletion::{
-    ConversationDeletionPlanRequest, PrivacyDeletionError, PrivacyDeletionExecutor,
-    PrivacyDeletionPlanner, RawExportDeletionPlanRequest, ResolvedDeletionBlob,
-    TenantDeletionPlanRequest,
+    ConversationDeletionPlanRequest, PrivacyDeletionError, PrivacyDeletionExecutionError,
+    PrivacyDeletionExecutor, PrivacyDeletionPlanner, RawExportDeletionPlanRequest,
+    ResolvedDeletionBlob, TenantDeletionPlanRequest,
 };
 use ratatoskr_claude_archive::{
     BlobRef, BlobStore, Config, Database, DigestAlgorithm, MediaType, ParserIdentity,
@@ -230,6 +230,11 @@ impl OperatorContext {
             Ok(report) => PrivacyDeleteExecuteExecution::Completed {
                 request_id: report.request_id,
             },
+            Err(PrivacyDeletionExecutionError::PlanOutdated) => {
+                PrivacyDeleteExecuteExecution::Failed {
+                    error_code: "plan_outdated".to_owned(),
+                }
+            }
             Err(_) => PrivacyDeleteExecuteExecution::Failed {
                 error_code: "operation_failed".to_owned(),
             },

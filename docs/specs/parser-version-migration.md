@@ -16,6 +16,7 @@ is not a database migration.
 
 - Each eligible archive goes through [reparse](archive-reparse.md) on its own. The others keep their
   classification.
+- An applied archive records the new parser version, so the next migration to it reports `already_current`.
 - A failure of one archive does not stop or roll back another. Results are `applied`, `unchanged` or
   `failed`.
 - The report ends `completed`, or `partial` when any archive failed. A partial result is never shown as full
@@ -24,7 +25,7 @@ is not a database migration.
 
 ## Boundary
 
-It changes only parser execution records and normalized revisions inside the current schema. It creates no
+It changes only what a reparse changes, inside the current schema. It creates no
 migration file, schema-version ledger, parallel schema, version negotiation or later contract major version.
 
 Tests: `crates/claude-archive/tests/parser_migration.rs`,

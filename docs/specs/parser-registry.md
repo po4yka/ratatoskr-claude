@@ -22,8 +22,8 @@ any of these typed outcomes:
 ## Parsers that stream
 
 The [Claude consumer export](claude-consumer-export.md) parser is declared here and selected like any other, but
-it has no executor over a whole document, because it reads one record at a time. The import worker calls it. A
-reparse needs a newer version, and there is none; the first one must stream as well.
+it has no executor over a whole document, because it reads one record at a time. The import worker and the
+reparse call it. A reparse needs a newer version, and there is none yet.
 
 ## Exact lookup for operators
 

@@ -1,7 +1,13 @@
 //! Tenant-scoped privacy inventory planning.
 
+use super::persistence::{NewRequest, load_request_inventory, renew_inventory, scope_of};
 use super::planning_closure::add_dependent_closure;
-use super::*;
+use super::{
+    BTreeMap, ConversationDeletionPlanRequest, DeletionAction, DeletionInventory,
+    DeletionInventoryItem, DeletionItemKind, DeletionScope, PgPool, Postgres, PrivacyDeletionError,
+    PrivacyDeletionPlanner, RawExportDeletionPlanRequest, TenantDeletionPlanRequest, Transaction,
+    Uuid, lock_tenant, persistence,
+};
 use crate::announced_subjects;
 
 impl PrivacyDeletionPlanner {
@@ -20,31 +26,15 @@ impl PrivacyDeletionPlanner {
         &self,
         request: &TenantDeletionPlanRequest,
     ) -> Result<DeletionInventory, PrivacyDeletionError> {
-        let mut transaction = self.pool.begin().await?;
-        lock_tenant(&mut transaction, &request.tenant_ref).await?;
-        lock_tenant(&mut transaction, &request.account_id.to_string()).await?;
-        require_account(&mut transaction, request.account_id).await?;
-
-        if let Some(inventory) = load_existing(&mut transaction, request).await? {
-            transaction.commit().await?;
-            return Ok(inventory);
-        }
-
-        let mut items = enumerate_tenant(&mut transaction, request).await?;
-        let owners =
-            announced_subjects::owners_of_accounts(&mut transaction, &[request.account_id]).await?;
-        add_dependent_closure(&mut transaction, &owners, &mut items).await?;
-        items.sort_by(|left, right| {
-            (left.kind, &left.subject_id, left.action).cmp(&(
-                right.kind,
-                &right.subject_id,
-                right.action,
-            ))
-        });
-        let inventory = DeletionInventory::from_items(request.request_id, items);
-        persist_inventory(&mut transaction, request, &inventory).await?;
-        transaction.commit().await?;
-        Ok(inventory)
+        self.plan(&NewRequest {
+            tenant_ref: &request.tenant_ref,
+            account_id: request.account_id,
+            request_id: request.request_id,
+            request_key: &request.request_key,
+            correlation_id: &request.correlation_id,
+            scope: DeletionScope::Tenant,
+        })
+        .await
     }
 
     /// Plans one raw-export scope for an authenticated tenant account.
@@ -57,61 +47,15 @@ impl PrivacyDeletionPlanner {
         &self,
         request: &RawExportDeletionPlanRequest,
     ) -> Result<DeletionInventory, PrivacyDeletionError> {
-        let mut transaction = self.pool.begin().await?;
-        lock_tenant(&mut transaction, &request.tenant_ref).await?;
-        lock_tenant(&mut transaction, &request.account_id.to_string()).await?;
-        require_account(&mut transaction, request.account_id).await?;
-        let owned: bool = sqlx::query_scalar(
-            "select exists(select 1 from claude_archive.exports
-             where export_id = $1 and account_ref = $2)",
-        )
-        .bind(request.export_id)
-        .bind(request.account_id)
-        .fetch_one(&mut *transaction)
-        .await?;
-        if !owned {
-            transaction.rollback().await?;
-            return Err(PrivacyDeletionError::NotFound);
-        }
-
-        let export_ids = [request.export_id];
-        let mut items = Vec::new();
-        add_uuid_blob_rows_for_exports(
-            &mut transaction,
-            &mut items,
-            DeletionItemKind::RawArchive,
-            "select export_id, blob_ref from claude_archive.exports
-             where export_id = any($1) order by export_id",
-            &export_ids,
-            DeletionAction::EraseBlob,
-        )
-        .await?;
-        add_export_rows(&mut transaction, &export_ids, &mut items).await?;
-        add_observed_subjects(&mut transaction, &export_ids, &mut items).await?;
-        let owners =
-            announced_subjects::owners_of_accounts(&mut transaction, &[request.account_id]).await?;
-        add_dependent_closure(&mut transaction, &owners, &mut items).await?;
-        items.sort_by(|left, right| {
-            (left.kind, &left.subject_id, left.action).cmp(&(
-                right.kind,
-                &right.subject_id,
-                right.action,
-            ))
-        });
-        let inventory = DeletionInventory::from_items(request.request_id, items);
-        persist_scoped_inventory(
-            &mut transaction,
-            &request.tenant_ref,
-            request.request_id,
-            &request.request_key,
-            &request.correlation_id,
-            "raw_export",
-            Some(request.export_id),
-            &inventory,
-        )
-        .await?;
-        transaction.commit().await?;
-        Ok(inventory)
+        self.plan(&NewRequest {
+            tenant_ref: &request.tenant_ref,
+            account_id: request.account_id,
+            request_id: request.request_id,
+            request_key: &request.request_key,
+            correlation_id: &request.correlation_id,
+            scope: DeletionScope::RawExport(request.export_id),
+        })
+        .await
     }
 
     /// Plans one conversation and every retained raw archive containing it.
@@ -124,77 +68,45 @@ impl PrivacyDeletionPlanner {
         &self,
         request: &ConversationDeletionPlanRequest,
     ) -> Result<DeletionInventory, PrivacyDeletionError> {
+        self.plan(&NewRequest {
+            tenant_ref: &request.tenant_ref,
+            account_id: request.account_id,
+            request_id: request.request_id,
+            request_key: &request.request_key,
+            correlation_id: &request.correlation_id,
+            scope: DeletionScope::Conversation(request.conversation_id),
+        })
+        .await
+    }
+
+    /// Stores the inventory of a new request, or renews that of a request whose rows are still
+    /// there. A request past that point keeps the inventory it was executed with.
+    async fn plan(
+        &self,
+        request: &NewRequest<'_>,
+    ) -> Result<DeletionInventory, PrivacyDeletionError> {
         let mut transaction = self.pool.begin().await?;
-        lock_tenant(&mut transaction, &request.tenant_ref).await?;
+        lock_tenant(&mut transaction, request.tenant_ref).await?;
         lock_tenant(&mut transaction, &request.account_id.to_string()).await?;
-        require_account(&mut transaction, request.account_id).await?;
-        let owned: bool = sqlx::query_scalar(
-            "select exists(
-                 select 1 from claude_archive.conversations
-                 where conversation_id = $1 and account_id = $2
-             )",
-        )
-        .bind(request.conversation_id)
-        .bind(request.account_id)
-        .fetch_one(&mut *transaction)
-        .await?;
-        if !owned {
-            transaction.rollback().await?;
-            return Err(PrivacyDeletionError::NotFound);
+        let known = load_existing(&mut transaction, request).await?;
+        if let Some(state) = &known
+            && state != "planned"
+        {
+            let items = load_request_inventory(&mut transaction, request.request_id)
+                .await?
+                .ok_or(PrivacyDeletionError::Conflict)?;
+            transaction.commit().await?;
+            return Ok(DeletionInventory::from_items(request.request_id, items));
         }
-
-        let export_ids: Vec<Uuid> = sqlx::query_scalar(
-            "select e.export_id from claude_archive.exports e
-             join claude_archive.export_observations o on o.export_id = e.export_id
-             where e.account_ref = $1 and o.subject_kind = 'conversation'
-               and o.subject_id = $2 order by e.export_id",
-        )
-        .bind(request.account_id)
-        .bind(request.conversation_id)
-        .fetch_all(&mut *transaction)
-        .await?;
-        if export_ids.is_empty() {
-            transaction.rollback().await?;
-            return Err(PrivacyDeletionError::NotFound);
+        if known.is_none() {
+            require_scope(&mut transaction, request.account_id, request.scope).await?;
+            persistence::insert_request(&mut transaction, request).await?;
         }
-
-        let mut items = Vec::new();
-        add_uuid_blob_rows_for_exports(
-            &mut transaction,
-            &mut items,
-            DeletionItemKind::RawArchive,
-            "select export_id, blob_ref from claude_archive.exports
-             where export_id = any($1) order by export_id",
-            &export_ids,
-            DeletionAction::EraseBlob,
-        )
-        .await?;
-        add_export_rows(&mut transaction, &export_ids, &mut items).await?;
-        add_observed_subjects(&mut transaction, &export_ids, &mut items).await?;
-        let owners =
-            announced_subjects::owners_of_accounts(&mut transaction, &[request.account_id]).await?;
-        add_dependent_closure(&mut transaction, &owners, &mut items).await?;
-        items.sort_by(|left, right| {
-            (left.kind, &left.subject_id, left.action).cmp(&(
-                right.kind,
-                &right.subject_id,
-                right.action,
-            ))
-        });
-        let inventory = DeletionInventory::from_items(request.request_id, items);
-        persist_scoped_inventory(
-            &mut transaction,
-            &request.tenant_ref,
-            request.request_id,
-            &request.request_key,
-            &request.correlation_id,
-            "conversation",
-            Some(request.conversation_id),
-            &inventory,
-        )
-        .await?;
+        // The target of a known request can be gone. Its inventory is then empty and completes.
+        let items = enumerate_scope(&mut transaction, request.account_id, request.scope).await?;
+        renew_inventory(&mut transaction, request.request_id, &items).await?;
         transaction.commit().await?;
-        Ok(inventory)
+        Ok(DeletionInventory::from_items(request.request_id, items))
     }
 }
 
@@ -239,7 +151,7 @@ impl DeletionItemKind {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(super) fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "raw_archive" => Self::RawArchive,
             "extracted_artifact" => Self::ExtractedArtifact,
@@ -278,7 +190,7 @@ impl DeletionAction {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(super) fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "erase_blob" => Self::EraseBlob,
             "remove_record" => Self::RemoveRecord,
@@ -290,110 +202,117 @@ impl DeletionAction {
     }
 }
 
-async fn lock_tenant(
-    transaction: &mut Transaction<'_, Postgres>,
-    tenant_ref: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(tenant_ref)
-        .execute(&mut **transaction)
-        .await?;
-    Ok(())
-}
-
-async fn require_account(
+/// Requires that the account owns the target of a new request.
+async fn require_scope(
     transaction: &mut Transaction<'_, Postgres>,
     account_id: Uuid,
+    scope: DeletionScope,
 ) -> Result<(), PrivacyDeletionError> {
-    let exists: bool = sqlx::query_scalar(
-        "select exists(select 1 from claude_archive.accounts where account_id = $1)",
-    )
-    .bind(account_id)
-    .fetch_one(&mut **transaction)
-    .await?;
-    if exists {
-        Ok(())
-    } else {
-        Err(PrivacyDeletionError::NotFound)
-    }
+    let query = match scope {
+        DeletionScope::Tenant => {
+            "select exists(select 1 from claude_archive.accounts
+                           where account_id = $1 and $2::uuid is null)"
+        }
+        DeletionScope::RawExport(_) => {
+            "select exists(select 1 from claude_archive.exports
+                           where account_ref = $1 and export_id = $2)"
+        }
+        DeletionScope::Conversation(_) => {
+            "select exists(select 1 from claude_archive.conversations c
+                           join claude_archive.export_observations o
+                             on o.subject_kind = 'conversation' and o.subject_id = c.conversation_id
+                           join claude_archive.exports e
+                             on e.export_id = o.export_id and e.account_ref = c.account_id
+                           where c.account_id = $1 and c.conversation_id = $2)"
+        }
+    };
+    let owned: bool = sqlx::query_scalar(query)
+        .bind(account_id)
+        .bind(scope.id())
+        .fetch_one(&mut **transaction)
+        .await?;
+    owned.then_some(()).ok_or(PrivacyDeletionError::NotFound)
 }
 
+/// The state of the request that has this key already.
 async fn load_existing(
     transaction: &mut Transaction<'_, Postgres>,
-    request: &TenantDeletionPlanRequest,
-) -> Result<Option<DeletionInventory>, PrivacyDeletionError> {
-    let existing: Option<(Uuid, String, Option<Uuid>, String)> = sqlx::query_as(
-        "select request_id, scope_kind, scope_id, correlation_id
+    request: &NewRequest<'_>,
+) -> Result<Option<String>, PrivacyDeletionError> {
+    let existing: Option<(Uuid, Uuid, String, Option<Uuid>, String, String)> = sqlx::query_as(
+        "select request_id, account_id, scope_kind, scope_id, correlation_id, state
          from claude_archive.privacy_deletion_requests
-         where tenant_ref = $1 and request_key = $2",
+         where tenant_ref = $1 and request_key = $2 for update",
     )
-    .bind(&request.tenant_ref)
-    .bind(&request.request_key)
+    .bind(request.tenant_ref)
+    .bind(request.request_key)
     .fetch_optional(&mut **transaction)
     .await?;
-    let Some((request_id, scope_kind, scope_id, correlation_id)) = existing else {
+    let Some((request_id, account_id, scope_kind, scope_id, correlation_id, state)) = existing
+    else {
         return Ok(None);
     };
-    if request_id != request.request_id
-        || scope_kind != "tenant"
-        || scope_id.is_some()
+    if (request_id, account_id) != (request.request_id, request.account_id)
+        || scope_of(&scope_kind, scope_id) != Some(request.scope)
         || correlation_id != request.correlation_id
     {
         return Err(PrivacyDeletionError::Conflict);
     }
-
-    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
-        "select item_kind, subject_id, action, blob_ref
-         from claude_archive.privacy_deletion_items
-         where request_id = $1 order by item_index",
-    )
-    .bind(request_id)
-    .fetch_all(&mut **transaction)
-    .await?;
-    let mut items = Vec::with_capacity(rows.len());
-    for (kind, subject_id, action, blob_ref) in rows {
-        let (Some(kind), Some(action)) = (
-            DeletionItemKind::parse(&kind),
-            DeletionAction::parse(&action),
-        ) else {
-            return Err(PrivacyDeletionError::Conflict);
-        };
-        items.push(DeletionInventoryItem {
-            kind,
-            subject_id,
-            action,
-            blob_ref,
-        });
-    }
-    Ok(Some(DeletionInventory::from_items(request_id, items)))
+    Ok(Some(state))
 }
 
-async fn enumerate_tenant(
+/// Everything that the deletion of `scope` removes or keeps now, in a stable order.
+pub(super) async fn enumerate_scope(
     transaction: &mut Transaction<'_, Postgres>,
-    request: &TenantDeletionPlanRequest,
-) -> Result<Vec<DeletionInventoryItem>, PrivacyDeletionError> {
+    account_id: Uuid,
+    scope: DeletionScope,
+) -> Result<Vec<DeletionInventoryItem>, sqlx::Error> {
     let export_ids: Vec<Uuid> = sqlx::query_scalar(
-        "select export_id from claude_archive.exports
-         where account_ref = $1 order by export_id",
+        "select e.export_id from claude_archive.exports e
+         where e.account_ref = $1
+           and case $2
+               when 'raw_export' then e.export_id = $3
+               when 'conversation' then exists (
+                   select 1 from claude_archive.export_observations o
+                   where o.export_id = e.export_id and o.subject_kind = 'conversation'
+                     and o.subject_id = $3)
+               else true end
+         order by e.export_id",
     )
-    .bind(request.account_id)
+    .bind(account_id)
+    .bind(scope.kind())
+    .bind(scope.id())
     .fetch_all(&mut **transaction)
     .await?;
-    let mut inventory = Vec::new();
-    add_blob_rows(
+    let mut items = Vec::new();
+    add_uuid_blob_rows_for_exports(
         transaction,
-        &mut inventory,
+        &mut items,
         DeletionItemKind::RawArchive,
         "select export_id, blob_ref from claude_archive.exports
-         where account_ref = $1 order by export_id",
-        request.account_id,
+         where export_id = any($1) order by export_id",
+        &export_ids,
+        DeletionAction::EraseBlob,
     )
     .await?;
-    add_export_rows(transaction, &export_ids, &mut inventory).await?;
-    add_account_rows(transaction, request.account_id, &mut inventory).await?;
-    add_delivery_rows(transaction, &export_ids, request.account_id, &mut inventory).await?;
-    add_shared_blobs(transaction, request.account_id, &mut inventory).await?;
-    Ok(inventory)
+    add_export_rows(transaction, &export_ids, &mut items).await?;
+    if scope == DeletionScope::Tenant {
+        add_account_rows(transaction, account_id, &mut items).await?;
+        add_delivery_rows(transaction, &export_ids, account_id, &mut items).await?;
+        add_shared_blobs(transaction, account_id, &mut items).await?;
+    } else {
+        add_observed_subjects(transaction, &export_ids, &mut items).await?;
+    }
+    let owners = announced_subjects::owners_of_accounts(transaction, &[account_id]).await?;
+    add_dependent_closure(transaction, &owners, &mut items).await?;
+    items.sort_by(|left, right| {
+        (left.kind, &left.subject_id, left.action).cmp(&(
+            right.kind,
+            &right.subject_id,
+            right.action,
+        ))
+    });
+    Ok(items)
 }
 
 async fn add_export_rows(
@@ -703,23 +622,6 @@ async fn add_shared_blobs(
     Ok(())
 }
 
-async fn add_blob_rows(
-    transaction: &mut Transaction<'_, Postgres>,
-    inventory: &mut Vec<DeletionInventoryItem>,
-    kind: DeletionItemKind,
-    query: &'static str,
-    account_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(query)
-        .bind(account_id)
-        .fetch_all(&mut **transaction)
-        .await?;
-    for (id, blob_ref) in rows {
-        inventory.push(item(kind, id, DeletionAction::EraseBlob, Some(blob_ref)));
-    }
-    Ok(())
-}
-
 async fn add_uuid_rows(
     transaction: &mut Transaction<'_, Postgres>,
     inventory: &mut Vec<DeletionInventoryItem>,
@@ -786,22 +688,4 @@ fn item(
         action,
         blob_ref,
     }
-}
-
-async fn persist_inventory(
-    transaction: &mut Transaction<'_, Postgres>,
-    request: &TenantDeletionPlanRequest,
-    inventory: &DeletionInventory,
-) -> Result<(), sqlx::Error> {
-    persist_scoped_inventory(
-        transaction,
-        &request.tenant_ref,
-        request.request_id,
-        &request.request_key,
-        &request.correlation_id,
-        "tenant",
-        None,
-        inventory,
-    )
-    .await
 }

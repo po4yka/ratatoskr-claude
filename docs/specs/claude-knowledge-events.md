@@ -39,7 +39,8 @@ stops the publisher and the process.
   fact counts it in a gap of kind `unprojected_project`, `unprojected_conversation` or
   `unprojected_artifact`. The archive is then never announced as complete, and a reparse announces the import
   fact again.
-- An import fact announced again after a reparse keeps the completeness report of the first import.
+- An import fact announced again after a reparse carries the completeness report of that reparse. A reparse that changed
+  no record announces it only when the completeness or the gaps differ from the last one.
 - A conversation or Artifact fact whose envelope is larger than `RATATOSKR__RECEIPT__MAX_EVENT_BYTES` (default
   8000000, range 65536 to 8388608) is not enqueued. The operation report then warns
   `ai_archive.facts.too_large`.

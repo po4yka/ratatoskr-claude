@@ -74,6 +74,7 @@ pub(super) async fn add_dependent_closure(
     add_project_children(transaction, &mut closure).await?;
     add_message_children(transaction, &mut closure).await?;
     add_artifact_children(transaction, &mut closure).await?;
+    add_snapshot_blobs(transaction, &mut closure).await?;
     add_blob_decisions(transaction, &mut closure).await?;
     add_downstream(transaction, owners, &mut closure).await
 }
@@ -323,6 +324,53 @@ async fn add_artifact_children(
     Ok(())
 }
 
+/// Erases the texts of Artifact versions that only the removed exports presented.
+///
+/// A kept Artifact can show such a text now. It then takes the text of a retained export in the
+/// row phase, which decides again whether a row still names the blob.
+async fn add_snapshot_blobs(
+    transaction: &mut Transaction<'_, Postgres>,
+    closure: &mut Closure<'_>,
+) -> Result<(), sqlx::Error> {
+    let exports: Vec<Uuid> = closure
+        .items
+        .iter()
+        .filter(|item| item.kind == DeletionItemKind::RawArchive)
+        .filter_map(|item| Uuid::parse_str(&item.subject_id).ok())
+        .collect();
+    let blobs: Vec<String> = sqlx::query_scalar(
+        "select blob from (
+             select unnest(v.blob_refs) as blob, o.export_id = any($1) as removed
+             from claude_archive.entity_versions v
+             join claude_archive.export_observations o
+               on o.subject_kind = v.entity_kind and o.subject_id = v.entity_id
+              and o.content_digest = v.content_digest
+             where exists (select 1 from claude_archive.export_observations s
+                           where s.export_id = any($1) and s.subject_kind = 'artifact'
+                             and s.subject_id = v.entity_id)) named
+         group by blob having bool_and(removed) order by blob",
+    )
+    .bind(&exports)
+    .fetch_all(&mut **transaction)
+    .await?;
+    for blob in blobs {
+        let kept = (
+            DeletionItemKind::SharedBlob,
+            blob.clone(),
+            DeletionAction::RetainShared,
+        );
+        if !closure.seen.contains(&kept) {
+            closure.push(
+                DeletionItemKind::SharedBlob,
+                blob.clone(),
+                DeletionAction::EraseBlob,
+                Some(blob),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Erases a child's blob unless a record the deletion keeps still references it.
 async fn add_blob_decisions(
     transaction: &mut Transaction<'_, Postgres>,
@@ -384,6 +432,14 @@ async fn add_blob_decisions(
         })
         .collect();
     for (kind, id, blob, is_shared) in decisions {
+        let decided_later = (
+            DeletionItemKind::SharedBlob,
+            blob.clone(),
+            DeletionAction::EraseBlob,
+        );
+        if closure.seen.contains(&decided_later) {
+            continue;
+        }
         if is_shared {
             closure.push(
                 DeletionItemKind::SharedBlob,

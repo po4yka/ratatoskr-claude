@@ -1,27 +1,38 @@
 //! Verified deterministic replay of preserved raw Claude archives.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read as _;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-
-use crate::contract_projection::{ImportProjection, ReportView};
-use crate::conversation_messages::{persist_messages, record_revision, stored_messages};
-use crate::entity_versions::{self, Standing, conversation_digest};
-use crate::provider_time::provider_instant_text;
 use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::contract_projection::ImportProjection;
+use crate::conversation_messages::{persist_messages, record_revision, stored_messages};
+use crate::entity_versions::{self, Standing, conversation_digest};
+use crate::initial_import::{
+    ExportRecord, InitialImportWorker, Tally, completeness_status, record_outcome,
+};
+use crate::parser_registry::compare_versions;
+use crate::provider_time::provider_instant_text;
 use crate::{
-    ArchiveError, ArchiveInspector, BlobRef, BlobStore, DigestAlgorithm, Limits, MediaType,
-    ParsedExport, ParserCapability, ParserExecutionError, ParserExecutionInput, ParserIdentity,
-    ParserRegistry, PlatformUsers, StoreError,
+    ArchiveError, ArchiveInventory, BlobRef, BlobStore, CompletenessStatus, CompletenessWarning,
+    DetectedSchema, DigestAlgorithm, Limits, MediaType, ParserCapability, ParserExecutionError,
+    ParserIdentity, ParserRegistry, PlatformUsers, StoreError,
 };
 
+type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
+
+/// What a parser must read for a reparse.
+pub(crate) const REPARSE_CAPABILITIES: [ParserCapability; 1] = [ParserCapability::Conversations];
+
+/// The warning for a subject that an earlier parser read and the target parser does not.
+const COVERAGE_OMISSION: &str = "coverage_omission";
+
 /// Classification of one normalized subject comparison.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReparseChangeKind {
     /// Newly evidenced subject.
@@ -32,6 +43,12 @@ pub enum ReparseChangeKind {
     Unchanged,
     /// Existing subject was omitted and remains retained.
     ProposedRemoval,
+}
+
+impl ReparseChangeKind {
+    const fn is_new(self) -> bool {
+        matches!(self, Self::Added | Self::Changed)
+    }
 }
 
 /// One deterministic subject comparison.
@@ -76,60 +93,40 @@ pub struct ReparseReport {
     pub completeness: String,
 }
 
-/// Immutable comparison plan bound to safety-relevant inputs.
+/// What a reparse would do, bound to what the archive shows now.
 #[derive(Debug, Clone)]
 pub struct ReparsePlan {
     /// Operator-visible report.
     pub report: ReparseReport,
-    pub(crate) tenant_id: Uuid,
+    tenant_id: Uuid,
+    target: ParserIdentity,
+    projection_fingerprint: Vec<u8>,
+}
+
+/// One archive and the newer parser that reads it.
+#[derive(Debug)]
+pub(crate) struct Selected {
+    pub(crate) account_id: Uuid,
+    pub(crate) archive_id: Uuid,
     pub(crate) export_id: Uuid,
-    pub(crate) target: ParserIdentity,
     pub(crate) raw: BlobRef,
-    pub(crate) registry_fingerprint: Vec<u8>,
-    pub(crate) projection_fingerprint: Vec<u8>,
-    pub(crate) plan_fingerprint: Vec<u8>,
-    pub(crate) evidence: Vec<u8>,
-    pub(crate) parsed: ParsedExport,
+    pub(crate) detected: DetectedSchema,
+    pub(crate) target: ParserIdentity,
+    /// The parser that read the archive last.
+    recorded_version: String,
 }
 
-impl ReparsePlan {
-    /// The frame in which a streamed import stores one record after the other. It is no plan an
-    /// operator can apply: its fingerprints are empty.
-    pub(crate) fn for_record(
-        tenant_id: Uuid,
-        export_id: Uuid,
-        target: ParserIdentity,
-        raw: BlobRef,
-    ) -> Self {
-        Self {
-            report: ReparseReport {
-                archive_id: Uuid::nil(),
-                target_parser: String::new(),
-                raw_digest: raw.digest_hex.clone(),
-                changes: Vec::new(),
-                warnings: Vec::new(),
-                event_subjects: Vec::new(),
-                completeness: String::new(),
-            },
-            tenant_id,
-            export_id,
-            target,
-            raw,
-            registry_fingerprint: Vec::new(),
-            projection_fingerprint: Vec::new(),
-            plan_fingerprint: Vec::new(),
-            evidence: Vec::new(),
-            parsed: ParsedExport::default(),
-        }
-    }
-}
-
-/// A conversation as one export presented it: the shared row and the digest of the version this
-/// export observed, which is not necessarily the content the row holds now.
-#[derive(Debug, Clone)]
-pub(crate) struct CurrentConversation {
+/// One subject that an export presented, by its kind and its id here.
+#[derive(Debug)]
+struct Observed {
+    external_id: String,
+    /// The digest of the version that the export presented; for a document, of its row.
     digest: Option<String>,
+    /// Whether this transaction read it.
+    read_now: bool,
 }
+
+type Observations = BTreeMap<(String, Uuid), Observed>;
 
 type ExportReplayRow = (Uuid, String, Vec<u8>, i64, String, String, String);
 
@@ -174,12 +171,7 @@ pub enum ReparseError {
 /// Plans and applies exact parser replay.
 #[derive(Debug, Clone)]
 pub struct ReparseEngine {
-    pool: PgPool,
-    blobs: BlobStore,
-    registry: Arc<ParserRegistry>,
-    limits: Limits,
-    platform_users: PlatformUsers,
-    max_event_bytes: usize,
+    worker: InitialImportWorker,
 }
 
 impl ReparseEngine {
@@ -193,12 +185,7 @@ impl ReparseEngine {
         platform_users: PlatformUsers,
     ) -> Self {
         Self {
-            pool,
-            blobs,
-            registry,
-            limits,
-            platform_users,
-            max_event_bytes: crate::config::DEFAULT_MAX_EVENT_BYTES,
+            worker: InitialImportWorker::new(pool, blobs, registry, limits, platform_users),
         }
     }
 
@@ -206,11 +193,11 @@ impl ReparseEngine {
     /// enqueued (XR-021 CONTRACTS.md R2-04).
     #[must_use]
     pub const fn with_max_event_bytes(mut self, max_event_bytes: usize) -> Self {
-        self.max_event_bytes = max_event_bytes;
+        self.worker.max_event_bytes = max_event_bytes;
         self
     }
 
-    /// Produces a side-effect-free plan from verified raw evidence.
+    /// Does the whole reparse in a transaction that is rolled back, and reports what it did.
     ///
     /// # Errors
     /// Returns [`ReparseError`] for unavailable or invalid evidence.
@@ -220,176 +207,231 @@ impl ReparseEngine {
         archive_id: Uuid,
         target: ParserIdentity,
     ) -> Result<ReparsePlan, ReparseError> {
-        if privacy_blocked(&self.pool, tenant_id).await? {
+        let (report, projection_fingerprint) =
+            self.run((tenant_id, archive_id), &target, None).await?;
+        Ok(ReparsePlan {
+            report,
+            tenant_id,
+            target,
+            projection_fingerprint,
+        })
+    }
+
+    /// Applies an unchanged plan atomically, or returns the report of the first apply.
+    ///
+    /// # Errors
+    /// Returns [`ReparseError`] when the archive shows something else than at the time of the plan,
+    /// or persistence fails.
+    pub async fn apply(&self, plan: &ReparsePlan) -> Result<ReparseReport, ReparseError> {
+        let archive = (plan.tenant_id, plan.report.archive_id);
+        let planned = Some(plan.projection_fingerprint.as_slice());
+        Ok(self.run(archive, &plan.target, planned).await?.0)
+    }
+
+    /// Reads the archive again and stores what the target parser reads. It commits only when the
+    /// export still shows what `planned` is the fingerprint of. Returns the report and the
+    /// fingerprint of what the export showed before.
+    async fn run(
+        &self,
+        (tenant_id, archive_id): (Uuid, Uuid),
+        target: &ParserIdentity,
+        planned: Option<&[u8]>,
+    ) -> Result<(ReparseReport, Vec<u8>), ReparseError> {
+        let selected = self.select((tenant_id, archive_id), target).await?;
+        if selected.recorded_version == target.version() {
+            // The archive was read with this parser: by a reparse, whose report is the answer.
+            let report = prior_report(self.pool(), &selected).await?;
+            return Ok((report.ok_or(ReparseError::Conflict)?, Vec::new()));
+        }
+        if compare_versions(target.version(), &selected.recorded_version).is_le() {
             return Err(ReparseError::Conflict);
         }
+        let inventory = self.worker.inspect(&selected.raw).await?;
+        let mut tally = Tally::default();
+        let mut tx = self.pool().begin().await?;
+        let result = self
+            .store(&mut tx, &selected, inventory, planned, &mut tally)
+            .await;
+        // A blob that a stopped reparse stored has no row, and neither has a text that a newer
+        // reading replaced.
+        let blobs = &self.worker.blobs;
+        if result.is_ok() && planned.is_some() {
+            tx.commit().await?;
+            crate::blob_protocol::erase_released(self.pool(), blobs, tally.released).await;
+        } else {
+            tx.rollback().await?;
+            crate::blob_protocol::erase_unreferenced(self.pool(), blobs, tally.stored).await?;
+        }
+        result
+    }
+
+    async fn select(
+        &self,
+        (tenant_id, archive_id): (Uuid, Uuid),
+        target: &ParserIdentity,
+    ) -> Result<Selected, ReparseError> {
         let row: Option<ExportReplayRow> = sqlx::query_as(
             "select export_id,blob_ref,archive_hash,byte_size,acquisition,coalesce(detected_schema,''),coalesce(parser_version,'') from claude_archive.exports where ai_archive_id=$1 and (account_ref=$2 or organization_ref=$2)")
-            .bind(archive_id).bind(tenant_id).fetch_optional(&self.pool).await?;
-        let Some((export_id, blob_key, raw_hash, byte_size, acquisition, schema, current_version)) =
+            .bind(archive_id).bind(tenant_id).fetch_optional(self.pool()).await?;
+        let Some((export_id, blob_key, raw_hash, byte_size, acquisition, schema, recorded_version)) =
             row
         else {
             return Err(ReparseError::Conflict);
         };
-        let detected = crate::DetectedSchema::new(
+        let detected = DetectedSchema::new(
             crate::AcquisitionMode::parse(&acquisition).ok_or(ReparseError::Conflict)?,
             schema,
         );
-        let capabilities = [ParserCapability::Conversations];
-        let compatible = self.registry.compatible_versions(&detected, &capabilities);
-        let current_index = compatible
-            .iter()
-            .position(|item| item.version() == current_version)
-            .ok_or(ReparseError::Conflict)?;
-        let target_index = compatible
-            .iter()
-            .position(|item| item == &target)
-            .ok_or(ReparseError::Conflict)?;
-        if target_index <= current_index {
-            return Err(ReparseError::Conflict);
-        }
-        let compiled = self
-            .registry
-            .find_exact(&target, &detected, &capabilities)
-            .ok_or(ReparseError::Conflict)?;
-        let digest = encode_hex(&raw_hash);
-        if blob_key != format!("sha256/{digest}") || byte_size < 0 {
-            return Err(ReparseError::Conflict);
-        }
-        let raw = BlobRef {
-            owner_service: crate::blob_store::OWNER_SERVICE.to_owned(),
-            algorithm: DigestAlgorithm::Sha256,
-            digest_hex: digest.clone(),
-            media_type: MediaType::parse("application/zip")?,
-            length_bytes: u64::try_from(byte_size).map_err(|_| ReparseError::Conflict)?,
-        };
-        self.blobs.verify(&raw)?;
-        let inventory = ArchiveInspector::new(&self.limits).inspect(&self.blobs, &raw)?;
-        let evidence = read_parser_evidence(&self.blobs.read(&raw)?, &inventory)?;
-        let parsed = compiled.execute(ParserExecutionInput {
-            detected_schema: &detected,
-            evidence: &evidence,
-        })?;
-        if parsed.parser.parser_identifier != target.identifier()
-            || parsed.parser.parser_version != target.version()
+        if recorded_version.is_empty()
+            || !self
+                .worker
+                .registry
+                .compatible_versions(&detected, &REPARSE_CAPABILITIES)
+                .contains(target)
         {
             return Err(ReparseError::Conflict);
         }
-        let current = current_projection(&self.pool, export_id).await?;
+        let digest = encode_hex(&raw_hash);
+        if blob_key != format!("sha256/{digest}") {
+            return Err(ReparseError::Conflict);
+        }
+        Ok(Selected {
+            account_id: tenant_id,
+            archive_id,
+            export_id,
+            raw: BlobRef {
+                owner_service: crate::blob_store::OWNER_SERVICE.to_owned(),
+                algorithm: DigestAlgorithm::Sha256,
+                digest_hex: digest,
+                media_type: MediaType::parse("application/zip")?,
+                length_bytes: u64::try_from(byte_size).map_err(|_| ReparseError::Conflict)?,
+            },
+            detected,
+            target: target.clone(),
+            recorded_version,
+        })
+    }
+
+    /// Stores what the target parser reads, the report and the facts.
+    async fn store(
+        &self,
+        tx: &mut Tx<'_>,
+        selected: &Selected,
+        inventory: ArchiveInventory,
+        planned: Option<&[u8]>,
+        tally: &mut Tally,
+    ) -> Result<(ReparseReport, Vec<u8>), ReparseError> {
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(selected.account_id.to_string())
+            .execute(&mut **tx)
+            .await?;
+        crate::blob_protocol::share_erasure_gate(tx).await?;
+        // The archive was selected before the lock.
+        let recorded: Option<String> = sqlx::query_scalar(
+            "select parser_version from claude_archive.exports where export_id=$1",
+        )
+        .bind(selected.export_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten();
+        let before = observations(tx, selected.export_id).await?;
+        let fingerprint = digest_json(
+            &before
+                .iter()
+                .map(|(subject, observed)| (subject, &observed.digest))
+                .collect::<Vec<_>>(),
+        )?;
+        if privacy_blocked(tx, selected.account_id).await?
+            || recorded.as_ref() != Some(&selected.recorded_version)
+            || planned.is_some_and(|planned| planned != fingerprint)
+        {
+            return Err(ReparseError::Conflict);
+        }
+        self.worker
+            .store_again(tx, selected, inventory, tally)
+            .await?;
+        let after = observations(tx, selected.export_id).await?;
+        let mut completeness = tally.report(selected.archive_id);
+        let mut report = compare(selected, &before, &after);
+        if !report.warnings.is_empty() {
+            // An earlier parser read something that this one does not.
+            completeness.warnings.push(CompletenessWarning {
+                code: COVERAGE_OMISSION.to_owned(),
+            });
+            if completeness.status == CompletenessStatus::Complete {
+                completeness.status = CompletenessStatus::StructurallyPartial;
+            }
+        }
+        completeness_status(completeness.status).clone_into(&mut report.completeness);
+        let run_id = Uuid::now_v7();
+        sqlx::query("insert into claude_archive.import_runs (run_id,export_id,state) values ($1,$2,'publishing')")
+            .bind(run_id).bind(selected.export_id).execute(&mut **tx).await?;
+        let view = record_outcome(
+            tx,
+            (run_id, selected.export_id),
+            (selected.detected.identifier(), selected.target.version()),
+            &completeness,
+            &tally.unconfirmed_parts,
+        )
+        .await?;
+        if planned.is_some() {
+            self.record_run(tx, selected, &report, &fingerprint).await?;
+            ImportProjection {
+                users: &self.worker.platform_users,
+                account_id: selected.account_id,
+                export_id: selected.export_id,
+                archive_id: selected.archive_id,
+                raw: &selected.raw,
+                parser: &selected.target,
+                report: view,
+                head_always: false,
+                max_event_bytes: self.worker.max_event_bytes,
+            }
+            .publish(tx)
+            .await?;
+        }
+        Ok((report, fingerprint))
+    }
+
+    async fn record_run(
+        &self,
+        tx: &mut Tx<'_>,
+        selected: &Selected,
+        report: &ReparseReport,
+        projection_fingerprint: &[u8],
+    ) -> Result<(), ReparseError> {
         let registry_fingerprint = digest_json(
-            &compatible
+            &self
+                .worker
+                .registry
+                .compatible_versions(&selected.detected, &REPARSE_CAPABILITIES)
                 .iter()
                 .map(|id| format!("{}@{}", id.identifier(), id.version()))
                 .collect::<Vec<_>>(),
         )?;
-        let projection_fingerprint = digest_current(&current)?;
-        let report = compare(archive_id, &target, &digest, &current, &parsed)?;
-        let plan_fingerprint = digest_json(&report)?;
-        Ok(ReparsePlan {
-            report,
-            tenant_id,
-            export_id,
-            target,
-            raw,
-            registry_fingerprint,
-            projection_fingerprint,
-            plan_fingerprint,
-            evidence,
-            parsed,
-        })
-    }
-
-    /// Applies an unchanged plan atomically, or returns the prior report.
-    ///
-    /// # Errors
-    /// Returns [`ReparseError`] when fingerprints changed or persistence fails.
-    pub async fn apply(&self, plan: &ReparsePlan) -> Result<ReparseReport, ReparseError> {
-        if let Some(report) = prior_report(&self.pool, plan).await? {
-            return Ok(report);
-        }
-        if privacy_blocked(&self.pool, plan.tenant_id).await?
-            || digest_current(&current_projection(&self.pool, plan.export_id).await?)?
-                != plan.projection_fingerprint
-        {
-            return Err(ReparseError::Conflict);
-        }
-        self.blobs.verify(&plan.raw)?;
-        let evidence_ref = self
-            .blobs
-            .store(MediaType::parse("application/json")?, &plan.evidence)?;
-        let report_json = serde_json::to_value(&plan.report)?;
-        let state = if plan.report.changes.iter().any(|change| {
-            matches!(
-                change.kind,
-                ReparseChangeKind::Added | ReparseChangeKind::Changed
-            )
-        }) {
-            "applied"
-        } else {
-            "unchanged"
-        };
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
-            .bind(plan.tenant_id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        if let Some(report) = prior_report_in(&mut tx, plan).await? {
-            tx.rollback().await?;
-            return Ok(report);
-        }
-        crate::blob_protocol::register(
-            &mut tx,
-            &self.blobs,
-            &[&evidence_ref],
-            &[plan.evidence.as_slice()],
-        )
-        .await?;
-        sqlx::query("insert into claude_archive.extracted_artifacts (extracted_artifact_id,export_id,artifact_index,artifact_kind,blob_ref,content_hash,byte_size) values ($1,$2,0,'entry',$3,$4,$5) on conflict (export_id,artifact_index) do nothing")
-            .bind(Uuid::now_v7()).bind(plan.export_id).bind(format!("sha256/{}",evidence_ref.digest_hex))
-            .bind(decode_hex(&evidence_ref.digest_hex).ok_or(ReparseError::Conflict)?)
-            .bind(i64::try_from(evidence_ref.length_bytes).map_err(|_| ReparseError::Conflict)?).execute(&mut *tx).await?;
-        apply_conversations(&mut tx, plan).await?;
-        let import_run_id = Uuid::now_v7();
-        sqlx::query("insert into claude_archive.import_runs (run_id,export_id,state,warnings,finished_at) values ($1,$2,'completed',$3,now())")
-            .bind(import_run_id).bind(plan.export_id).bind(serde_json::to_value(&plan.report.warnings)?).execute(&mut *tx).await?;
-        sqlx::query("insert into claude_archive.completeness_reports (report_id,run_id,status,discovered_counts,missing_assets,unknown_variants,warnings) values ($1,$2,$3,$4,0,0,$5)")
-            .bind(Uuid::now_v7()).bind(import_run_id).bind(&plan.report.completeness)
-            .bind(serde_json::json!({"conversations":plan.parsed.conversations.len()}))
-            .bind(serde_json::to_value(&plan.report.warnings)?).execute(&mut *tx).await?;
+        let changed = report.changes.iter().any(|change| change.kind.is_new());
         sqlx::query("insert into claude_archive.reparse_runs (reparse_run_id,tenant_ref,export_id,parser_name,parser_version,raw_fingerprint,registry_fingerprint,projection_fingerprint,plan_fingerprint,dry_run,state,report,correlation_id,completed_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10,$11,$12,now())")
-            .bind(Uuid::now_v7()).bind(plan.tenant_id.to_string()).bind(plan.export_id).bind(plan.target.identifier()).bind(plan.target.version())
-            .bind(decode_hex(&plan.raw.digest_hex).ok_or(ReparseError::Conflict)?).bind(&plan.registry_fingerprint)
-            .bind(&plan.projection_fingerprint).bind(&plan.plan_fingerprint).bind(state).bind(report_json)
-            .bind(format!("reparse:{}",plan.report.archive_id)).execute(&mut *tx).await?;
-        ImportProjection {
-            users: &self.platform_users,
-            account_id: plan.tenant_id,
-            export_id: plan.export_id,
-            archive_id: plan.report.archive_id,
-            raw: &plan.raw,
-            parser: &plan.target,
-            report: ReportView::original(&mut tx, plan.export_id).await?,
-            head_always: false,
-            max_event_bytes: self.max_event_bytes,
-        }
-        .publish(&mut tx)
-        .await?;
-        tx.commit().await?;
-        Ok(plan.report.clone())
+            .bind(Uuid::now_v7()).bind(selected.account_id.to_string()).bind(selected.export_id)
+            .bind(selected.target.identifier()).bind(selected.target.version())
+            .bind(decode_hex(&selected.raw.digest_hex).ok_or(ReparseError::Conflict)?)
+            .bind(registry_fingerprint).bind(projection_fingerprint).bind(digest_json(report)?)
+            .bind(if changed { "applied" } else { "unchanged" }).bind(serde_json::to_value(report)?)
+            .bind(format!("reparse:{}", selected.archive_id)).execute(&mut **tx).await?;
+        Ok(())
     }
 
     /// Returns the owned pool for migration orchestration.
     #[must_use]
     pub const fn pool(&self) -> &PgPool {
-        &self.pool
+        &self.worker.pool
     }
 }
 
 /// Whether an unfinished deletion holds this account. A deletion is recorded under the account
 /// reference its caller supplied, which is the archive account id (XR-021 CONTRACTS.md R5-06).
-async fn privacy_blocked(pool: &PgPool, tenant_id: Uuid) -> Result<bool, sqlx::Error> {
+async fn privacy_blocked(tx: &mut Tx<'_>, tenant_id: Uuid) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("select exists(select 1 from claude_archive.privacy_deletion_requests where tenant_ref=$1 and state<>'completed')")
-        .bind(tenant_id.to_string()).fetch_one(pool).await
+        .bind(tenant_id.to_string()).fetch_one(&mut **tx).await
 }
 
 pub(crate) fn read_parser_evidence(
@@ -415,125 +457,154 @@ pub(crate) fn read_parser_evidence(
     Ok(evidence)
 }
 
-/// The version of one conversation that this export already presented, when it did.
-pub(crate) async fn current_conversation(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    (account_id, export_id): (Uuid, Uuid),
-    external_id: &str,
-) -> Result<BTreeMap<String, CurrentConversation>, sqlx::Error> {
-    let digest: Option<Option<String>> = sqlx::query_scalar("select o.content_digest from claude_archive.conversations c join claude_archive.export_observations o on o.subject_kind='conversation' and o.subject_id=c.conversation_id where c.account_id=$1 and c.external_conversation_id=$2 and o.export_id=$3")
-        .bind(account_id).bind(external_id).bind(export_id).fetch_optional(&mut **tx).await?;
-    Ok(digest
-        .map(|digest| (external_id.to_owned(), CurrentConversation { digest }))
-        .into_iter()
-        .collect())
-}
-
-pub(crate) async fn current_projection(
-    pool: &PgPool,
-    export_id: Uuid,
-) -> Result<BTreeMap<String, CurrentConversation>, sqlx::Error> {
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as("select c.external_conversation_id,o.content_digest from claude_archive.conversations c join claude_archive.export_observations o on o.subject_kind='conversation' and o.subject_id=c.conversation_id where o.export_id=$1 order by c.external_conversation_id")
-        .bind(export_id).fetch_all(pool).await?;
+/// What the export presented until now, except the messages, parts and Artifact versions, whose
+/// digest is part of that of their conversation or Artifact.
+async fn observations(tx: &mut Tx<'_>, export_id: Uuid) -> Result<Observations, sqlx::Error> {
+    let rows: Vec<(String, Uuid, String, Option<String>, bool)> = sqlx::query_as(
+        "select o.subject_kind, o.subject_id, s.external_id, coalesce(o.content_digest, s.digest),
+                o.observed_at = now()
+         from (select 'project' as kind, project_id as id, external_project_id as external_id,
+                      null as digest
+               from claude_archive.projects
+               union all
+               select 'project_source', s.source_id,
+                      p.external_project_id || '/' || s.external_source_id,
+                      md5(jsonb_build_array(s.title, s.mime_type, s.byte_size, s.blob_ref,
+                                            s.locally_backed_up)::text)
+               from claude_archive.project_sources s join claude_archive.projects p using (project_id)
+               union all
+               select 'conversation', conversation_id, external_conversation_id, null
+               from claude_archive.conversations
+               union all
+               select 'artifact', artifact_id, external_artifact_id, null
+               from claude_archive.artifacts) s
+         join claude_archive.export_observations o
+           on o.subject_kind = s.kind and o.subject_id = s.id
+         where o.export_id = $1",
+    )
+    .bind(export_id)
+    .fetch_all(&mut **tx)
+    .await?;
     Ok(rows
         .into_iter()
-        .map(|(external, digest)| (external, CurrentConversation { digest }))
+        .map(|(kind, id, external_id, digest, read_now)| {
+            (
+                (kind, id),
+                Observed {
+                    external_id,
+                    digest,
+                    read_now,
+                },
+            )
+        })
         .collect())
 }
 
-pub(crate) fn compare(
-    archive_id: Uuid,
-    target: &ParserIdentity,
-    raw_digest: &str,
-    current: &BTreeMap<String, CurrentConversation>,
-    parsed: &ParsedExport,
-) -> Result<ReparseReport, serde_json::Error> {
-    let parsed_map = parsed
-        .conversations
-        .iter()
-        .map(|item| (item.external_id.clone(), item))
-        .collect::<BTreeMap<_, _>>();
+/// Names what the new reading of an export added, changed and no longer has.
+fn compare(selected: &Selected, before: &Observations, after: &Observations) -> ReparseReport {
     let mut changes = Vec::new();
     let mut warnings = Vec::new();
-    let mut event_subjects = Vec::new();
-    for (id, item) in &parsed_map {
-        let kind = match current.get(id) {
+    let mut event_subjects = BTreeSet::new();
+    for ((subject_kind, id), now) in after {
+        let kind = match before.get(&(subject_kind.clone(), *id)) {
+            _ if !now.read_now => ReparseChangeKind::ProposedRemoval,
             None => ReparseChangeKind::Added,
-            Some(old) if old.digest == Some(conversation_digest(item)?) => {
+            Some(old) if old.digest.is_some() && old.digest == now.digest => {
                 ReparseChangeKind::Unchanged
             }
             Some(_) => ReparseChangeKind::Changed,
         };
-        if matches!(kind, ReparseChangeKind::Added | ReparseChangeKind::Changed) {
-            event_subjects.push(format!("conversation:{id}"));
+        if kind == ReparseChangeKind::ProposedRemoval {
+            warnings.push(ReparseWarning {
+                code: COVERAGE_OMISSION.to_owned(),
+                subject_id: Some(now.external_id.clone()),
+            });
+        }
+        if kind.is_new() {
+            // A document is announced with its project.
+            event_subjects.insert(match now.external_id.split_once('/') {
+                Some((project, _)) if subject_kind == "project_source" => {
+                    format!("project:{project}")
+                }
+                _ => format!("{subject_kind}:{}", now.external_id),
+            });
         }
         changes.push(ReparseChange {
-            subject_kind: "conversation".to_owned(),
-            subject_id: id.clone(),
+            subject_kind: subject_kind.clone(),
+            subject_id: now.external_id.clone(),
             kind,
         });
     }
-    for id in current.keys().filter(|id| !parsed_map.contains_key(*id)) {
-        changes.push(ReparseChange {
-            subject_kind: "conversation".to_owned(),
-            subject_id: id.clone(),
-            kind: ReparseChangeKind::ProposedRemoval,
-        });
-        warnings.push(ReparseWarning {
-            code: "coverage_omission".to_owned(),
-            subject_id: Some(id.clone()),
-        });
-    }
-    changes.sort_by(|a, b| (&a.subject_kind, &a.subject_id).cmp(&(&b.subject_kind, &b.subject_id)));
+    changes.sort_by(|a, b| {
+        (&a.subject_kind, &a.subject_id, a.kind).cmp(&(&b.subject_kind, &b.subject_id, b.kind))
+    });
     warnings.sort_by(|a, b| (&a.code, &a.subject_id).cmp(&(&b.code, &b.subject_id)));
-    event_subjects.sort();
-    Ok(ReparseReport {
-        archive_id,
-        target_parser: format!("{}@{}", target.identifier(), target.version()),
-        raw_digest: raw_digest.to_owned(),
+    ReparseReport {
+        archive_id: selected.archive_id,
+        target_parser: format!(
+            "{}@{}",
+            selected.target.identifier(),
+            selected.target.version()
+        ),
+        raw_digest: selected.raw.digest_hex.clone(),
         changes,
         warnings,
-        event_subjects,
-        completeness: if current.keys().all(|id| parsed_map.contains_key(id)) {
-            "conversations_complete"
-        } else {
-            "structurally_partial"
-        }
-        .to_owned(),
-    })
+        event_subjects: event_subjects.into_iter().collect(),
+        completeness: String::new(),
+    }
 }
 
+/// Writes each conversation of `record` that the export did not present with this content before.
+/// Returns those of which the same export already brought later content.
 pub(crate) async fn apply_conversations(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    plan: &ReparsePlan,
-) -> Result<(), ReparseError> {
-    for change in &plan.report.changes {
-        if !matches!(
-            change.kind,
-            ReparseChangeKind::Added | ReparseChangeKind::Changed
-        ) {
+    tx: &mut Tx<'_>,
+    record: &ExportRecord,
+) -> Result<Vec<String>, ReparseError> {
+    let mut repeated = Vec::new();
+    for parsed in &record.parsed.conversations {
+        let digest = conversation_digest(parsed)?;
+        if is_presented(tx, record, &parsed.external_id, &digest).await? {
             continue;
         }
-        let Some(parsed) = plan
-            .parsed
-            .conversations
-            .iter()
-            .find(|item| item.external_id == change.subject_id)
-        else {
-            continue;
+        let written = write_conversation(tx, record, parsed, &digest).await?;
+        let kept = match written.standing {
+            Standing::Current => HashSet::new(),
+            // What no other export has is as good as this export reads it.
+            Standing::Past(_) => stored_messages(tx, written.id, Some(record.export_id)).await?,
+            Standing::Repeated(_) => {
+                repeated.push(parsed.external_id.clone());
+                stored_messages(tx, written.id, None).await?
+            }
         };
-        let written = write_conversation(tx, plan, parsed).await?;
-        let kept = if written.standing == Standing::Current {
-            HashSet::new()
-        } else {
-            stored_messages(tx, written.id).await?
-        };
-        persist_messages(tx, plan.export_id, written.id, parsed, &kept).await?;
+        persist_messages(tx, record.export_id, written.id, parsed, &kept).await?;
         if written.new_version {
-            record_revision(tx, plan.export_id, written.id, parsed).await?;
+            record_revision(tx, record.export_id, written.id, parsed).await?;
         }
     }
-    Ok(())
+    Ok(repeated)
+}
+
+/// Whether the export already presented this content of the conversation, which it now does again.
+async fn is_presented(
+    tx: &mut Tx<'_>,
+    record: &ExportRecord,
+    external_id: &str,
+    digest: &str,
+) -> Result<bool, sqlx::Error> {
+    let found = sqlx::query(
+        "update claude_archive.export_observations o set observed_at = now()
+         from claude_archive.conversations c
+         where c.account_id = $1 and c.external_conversation_id = $2 and o.export_id = $3
+           and o.subject_kind = 'conversation' and o.subject_id = c.conversation_id
+           and o.content_digest = $4",
+    )
+    .bind(record.account_id)
+    .bind(external_id)
+    .bind(record.export_id)
+    .bind(digest)
+    .execute(&mut **tx)
+    .await?;
+    Ok(found.rows_affected() > 0)
 }
 
 /// What writing one conversation found.
@@ -550,22 +621,22 @@ struct WrittenConversation {
 /// The parser stamp changes with the content only, so a newer parser that reads identical content
 /// leaves the published content digest stable.
 async fn write_conversation(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    plan: &ReparsePlan,
+    tx: &mut Tx<'_>,
+    record: &ExportRecord,
     parsed: &crate::Conversation,
+    digest: &str,
 ) -> Result<WrittenConversation, ReparseError> {
-    let digest = conversation_digest(parsed)?;
     let standing = entity_versions::standing(
         tx,
-        (plan.tenant_id, plan.export_id),
+        (record.account_id, record.export_id),
         (entity_versions::CONVERSATION, &parsed.external_id),
         parsed.updated_at.as_deref(),
         &parsed.parser,
     )
     .await?;
-    let (shown, known) = known_version(tx, plan.tenant_id, &parsed.external_id, &digest).await?;
+    let (shown, known) = known_version(tx, record.account_id, &parsed.external_id, digest).await?;
     let (id, new_version) = match standing {
-        Standing::Current => (write_current(tx, plan, parsed, &digest).await?, !shown),
+        Standing::Current => (write_current(tx, record, parsed, digest).await?, !shown),
         Standing::Past(id) => (id, !known),
         Standing::Repeated(id) => {
             return Ok(WrittenConversation {
@@ -577,11 +648,11 @@ async fn write_conversation(
     };
     entity_versions::present(
         tx,
-        plan.export_id,
+        record.export_id,
         entity_versions::CONVERSATION,
         id,
-        &digest,
-        serde_json::to_string(parsed)?,
+        (digest, serde_json::to_string(parsed)?),
+        &[],
     )
     .await?;
     Ok(WrittenConversation {
@@ -593,7 +664,7 @@ async fn write_conversation(
 
 /// Whether the conversation row holds the version `digest` now, and whether any archive showed it.
 async fn known_version(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut Tx<'_>,
     account_id: Uuid,
     external_id: &str,
     digest: &str,
@@ -615,54 +686,44 @@ async fn known_version(
 }
 
 async fn write_current(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    plan: &ReparsePlan,
+    tx: &mut Tx<'_>,
+    record: &ExportRecord,
     parsed: &crate::Conversation,
     digest: &str,
 ) -> Result<Uuid, sqlx::Error> {
     let project_id: Option<Uuid> = match parsed.project_external_id.as_deref() {
         Some(external) => sqlx::query_scalar("select project_id from claude_archive.projects where account_id=$1 and external_project_id=$2")
-            .bind(plan.tenant_id).bind(external).fetch_optional(&mut **tx).await?,
+            .bind(record.account_id).bind(external).fetch_optional(&mut **tx).await?,
         None => None,
     };
     let created = provider_instant_text(parsed.created_at.as_deref());
     let updated = provider_instant_text(parsed.updated_at.as_deref());
     sqlx::query_scalar("insert into claude_archive.conversations (conversation_id,account_id,external_conversation_id,project_id,title,upstream_state,provider_created_at,parser_name,parser_version,content_digest,external_project_id,provider_updated_at,listed_at) values ($1,$2,$3,$4,$5,'present',$6::timestamptz,$7,$8,$9,$10,$11::timestamptz,coalesce($6::timestamptz,now())) on conflict (account_id,external_conversation_id) do update set title=excluded.title,project_id=excluded.project_id,provider_created_at=excluded.provider_created_at,parser_name=case when claude_archive.conversations.content_digest is distinct from excluded.content_digest then excluded.parser_name else claude_archive.conversations.parser_name end,parser_version=case when claude_archive.conversations.content_digest is distinct from excluded.content_digest then excluded.parser_version else claude_archive.conversations.parser_version end,content_digest=excluded.content_digest,external_project_id=excluded.external_project_id,provider_updated_at=excluded.provider_updated_at,last_seen_at=now() returning conversation_id")
-        .bind(Uuid::now_v7()).bind(plan.tenant_id).bind(&parsed.external_id).bind(project_id).bind(&parsed.title)
+        .bind(Uuid::now_v7()).bind(record.account_id).bind(&parsed.external_id).bind(project_id).bind(&parsed.title)
         .bind(created).bind(&parsed.parser.parser_identifier).bind(&parsed.parser.parser_version).bind(digest)
         .bind(&parsed.project_external_id).bind(updated)
         .fetch_one(&mut **tx).await
 }
 
+/// The report with which the target parser read this archive first.
 async fn prior_report(
     pool: &PgPool,
-    plan: &ReparsePlan,
+    selected: &Selected,
 ) -> Result<Option<ReparseReport>, ReparseError> {
-    let value:Option<serde_json::Value>=sqlx::query_scalar("select report from claude_archive.reparse_runs where export_id=$1 and parser_name=$2 and parser_version=$3 and raw_fingerprint=$4 and registry_fingerprint=$5 and projection_fingerprint=$6").bind(plan.export_id).bind(plan.target.identifier()).bind(plan.target.version()).bind(decode_hex(&plan.raw.digest_hex).ok_or(ReparseError::Conflict)?).bind(&plan.registry_fingerprint).bind(&plan.projection_fingerprint).fetch_optional(pool).await?;
-    value
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(Into::into)
-}
-async fn prior_report_in(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    plan: &ReparsePlan,
-) -> Result<Option<ReparseReport>, ReparseError> {
-    let value:Option<serde_json::Value>=sqlx::query_scalar("select report from claude_archive.reparse_runs where export_id=$1 and parser_name=$2 and parser_version=$3 and raw_fingerprint=$4 and registry_fingerprint=$5 and projection_fingerprint=$6").bind(plan.export_id).bind(plan.target.identifier()).bind(plan.target.version()).bind(decode_hex(&plan.raw.digest_hex).ok_or(ReparseError::Conflict)?).bind(&plan.registry_fingerprint).bind(&plan.projection_fingerprint).fetch_optional(&mut **tx).await?;
-    value
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(Into::into)
-}
-fn digest_current(
-    value: &BTreeMap<String, CurrentConversation>,
-) -> Result<Vec<u8>, serde_json::Error> {
-    digest_json(
-        &value
-            .iter()
-            .map(|(id, item)| (id, &item.digest))
-            .collect::<Vec<_>>(),
+    let value: Option<serde_json::Value> = sqlx::query_scalar(
+        "select report from claude_archive.reparse_runs
+         where export_id = $1 and parser_name = $2 and parser_version = $3
+         order by started_at limit 1",
     )
+    .bind(selected.export_id)
+    .bind(selected.target.identifier())
+    .bind(selected.target.version())
+    .fetch_optional(pool)
+    .await?;
+    value
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(Into::into)
 }
 fn digest_json(value: &impl Serialize) -> Result<Vec<u8>, serde_json::Error> {
     Ok(Sha256::digest(serde_json::to_vec(value)?).to_vec())

@@ -85,6 +85,7 @@ pub(crate) async fn referenced_among(
             or exists (select 1 from claude_archive.project_sources s where s.blob_ref = k.key)
             or exists (select 1 from claude_archive.content_parts p where p.blob_ref = k.key)
             or exists (select 1 from claude_archive.artifact_versions v where v.blob_ref = k.key)
+            or exists (select 1 from claude_archive.entity_versions n where n.blob_refs @> array[k.key])
             or exists (select 1 from claude_archive.assets a where a.blob_ref = k.key)
             or exists (select 1 from claude_archive.projects pr where pr.instructions_blob_ref = k.key)",
     )
@@ -139,7 +140,17 @@ pub(crate) fn confirm(
 /// How many digests one transaction of [`erase_unreferenced`] locks.
 const ERASE_BATCH: usize = 100;
 
-/// Erases each blob among `digests` that no row names: the bytes of an import that was stopped.
+/// Notes that a row stopped naming the blob `key`. After the commit, [`erase_unreferenced`] decides
+/// whether another row still names it.
+pub(crate) fn release(released: &mut BTreeSet<String>, key: Option<&str>) {
+    released.extend(
+        key.and_then(|key| key.strip_prefix("sha256/"))
+            .map(str::to_owned),
+    );
+}
+
+/// Erases each blob among `digests` that no row names: the bytes of an import that was stopped, and
+/// those that a changed row named before.
 ///
 /// # Errors
 ///
@@ -168,6 +179,21 @@ pub(crate) async fn erase_unreferenced(
         tx.commit().await?;
     }
     Ok(())
+}
+
+/// [`erase_unreferenced`] after a commit. The commit stands when the erasure fails, so that is not an
+/// error of the work: the blob stays without a row.
+pub(crate) async fn erase_released(
+    pool: &sqlx::PgPool,
+    store: &BlobStore,
+    digests: BTreeSet<String>,
+) {
+    if erase_unreferenced(pool, store, digests).await.is_err() {
+        tracing::warn!(
+            class = "blob_kept",
+            "a blob that no row names could not be erased"
+        );
+    }
 }
 
 /// Stores the bytes of `reference` again from the staged bytes that hash to its digest.

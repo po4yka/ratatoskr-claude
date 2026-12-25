@@ -9,9 +9,8 @@
 //! the versions that the retained exports name.
 //!
 //! The versions are applied in the order in which the exports were received, with the importer's
-//! own rules and functions, so the result equals an import of the retained exports alone. Two
-//! things stay outside: a revision that a retained export has keeps its number, and the bytes of
-//! an Artifact version belong to the export that brought the version first.
+//! own rules and functions, so the result equals an import of the retained exports alone. One
+//! thing stays outside: a revision that a retained export has keeps its number.
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,9 +21,10 @@ use super::PrivacyDeletionExecutionError;
 use crate::Conversation;
 use crate::conversation_messages::{persist_messages, record_revision};
 use crate::entity_versions::{
-    ARTIFACT, ArtifactVersions, CONVERSATION, PROJECT, ProjectVersion, is_older,
+    ARTIFACT, ArtifactVersionContent, ArtifactVersions, CONVERSATION, PROJECT, ProjectVersion,
+    is_older,
 };
-use crate::import_artifacts::write_names;
+use crate::import_artifacts::{Replace, order_versions, write_names, write_version};
 use crate::provider_time::{provider_instant, provider_instant_text};
 
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -333,7 +333,7 @@ async fn has_revision(
 type PastExports = HashSet<Uuid>;
 
 /// Applies what the retained exports presented of an Artifact one after the other, as the importer
-/// does: current content brings its names, and its new versions go after the ones that are there. An
+/// does: current content brings its names and the text of its versions, and its new versions go after the ones that are there. An
 /// export whose version of the conversation is history only puts missing versions before them.
 async fn restore_artifact(
     tx: &mut Tx<'_>,
@@ -358,13 +358,21 @@ async fn restore_artifact(
     let past_exports = conversation.and_then(|conversation| standings.get(&conversation));
     let mut names: Option<ArtifactVersions> = None;
     let mut order: Vec<String> = Vec::new();
+    let mut contents: HashMap<String, ArtifactVersionContent> = HashMap::new();
     for (export_id, _, snapshot) in held {
         let shown: ArtifactVersions = serde_json::from_value(snapshot)?;
         let past = past_exports.is_some_and(|past| past.contains(&export_id));
         let mut missing: Vec<String> = Vec::new();
         for version in &shown.versions {
-            if !order.contains(version) && !missing.contains(version) {
-                missing.push(version.clone());
+            let name = &version.external_id;
+            let held = contents.get(name);
+            if held
+                .is_none_or(|held| !past && (version.blob_ref.is_some() || held.blob_ref.is_none()))
+            {
+                if held.is_none() {
+                    missing.push(name.clone());
+                }
+                contents.insert(name.clone(), version.clone());
             }
         }
         if past {
@@ -381,7 +389,28 @@ async fn restore_artifact(
         return Ok(());
     };
     write_names(tx, id, &names).await?;
-    order_versions(tx, id, &order).await
+    for (name, place) in order.iter().zip(0_i64..) {
+        if let Some(version) = contents.get(name) {
+            // The row is there: the deletion keeps every version that a retained export presented.
+            write_version(tx, id, version, place, Replace::Always).await?;
+        }
+    }
+    // A version that a retained export showed only to an earlier parser is in no snapshot. It goes
+    // first, so it is not taken for the latest one.
+    let stored: Vec<String> = sqlx::query_scalar(
+        "select external_version_id from claude_archive.artifact_versions
+         where artifact_id = $1 order by version_index",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let places: Vec<&str> = stored
+        .iter()
+        .filter(|name| !contents.contains_key(*name))
+        .chain(&order)
+        .map(String::as_str)
+        .collect();
+    Ok(order_versions(tx, id, &places).await?)
 }
 
 /// The retained exports whose version of the conversation the provider changed before the version
@@ -410,51 +439,6 @@ async fn past_exports(tx: &mut Tx<'_>, conversation_id: Uuid) -> Result<PastExpo
         }
     }
     Ok(past)
-}
-
-/// Numbers the versions of an Artifact in `order`. The index is unique at every moment, so all of
-/// them first move behind the last one.
-async fn order_versions(
-    tx: &mut Tx<'_>,
-    artifact_id: Uuid,
-    order: &[String],
-) -> Result<(), PrivacyDeletionExecutionError> {
-    let stored: Vec<(String, i64)> = sqlx::query_as(
-        "select external_version_id, version_index from claude_archive.artifact_versions
-         where artifact_id = $1 order by version_index",
-    )
-    .bind(artifact_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let numbered = order.iter().zip(0_i64..);
-    if stored.len() == order.len()
-        && stored
-            .iter()
-            .zip(numbered)
-            .all(|((name, index), (wanted, place))| name == wanted && *index == place)
-    {
-        return Ok(());
-    }
-    sqlx::query(
-        "update claude_archive.artifact_versions v set version_index = v.version_index + s.offset_by
-         from (select max(version_index) + 1 + cardinality($2::text[]) as offset_by
-               from claude_archive.artifact_versions where artifact_id = $1) s
-         where v.artifact_id = $1",
-    )
-    .bind(artifact_id)
-    .bind(order)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query(
-        "update claude_archive.artifact_versions v set version_index = o.place - 1
-         from unnest($2::text[]) with ordinality as o (version, place)
-         where v.artifact_id = $1 and v.external_version_id = o.version",
-    )
-    .bind(artifact_id)
-    .bind(order)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }
 
 /// A project is `locally_backed_up` exactly when it has sources and all are verified, so the

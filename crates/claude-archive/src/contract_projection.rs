@@ -57,50 +57,6 @@ pub(crate) struct ReportView {
     pub(crate) warnings: Vec<String>,
 }
 
-impl ReportView {
-    /// The report the export's first import persisted.
-    ///
-    /// A reparse re-announces the archive head under the same archive id, and what Knowledge was
-    /// told about the completeness of that archive is a property of the import, not of one
-    /// parser release: the status, counts and warnings stay those of the first import. An export
-    /// with no persisted report is announced as `unknown`, which names a gap, rather than being
-    /// promoted to a status nobody measured.
-    pub(crate) async fn original(
-        transaction: &mut Transaction<'_, Postgres>,
-        export_id: Uuid,
-    ) -> Result<Self, ReparseError> {
-        let row: Option<(String, serde_json::Value, Option<serde_json::Value>)> = sqlx::query_as(
-            "select r.status, r.discovered_counts, r.warnings
-             from claude_archive.completeness_reports r
-             join claude_archive.import_runs i on i.run_id = r.run_id
-             where i.export_id = $1 order by r.created_at, r.report_id limit 1",
-        )
-        .bind(export_id)
-        .fetch_optional(&mut **transaction)
-        .await?;
-        Ok(match row {
-            Some((status, counts, warnings)) => Self {
-                status,
-                counts,
-                warnings: warnings
-                    .as_ref()
-                    .and_then(serde_json::Value::as_array)
-                    .map_or_default(|codes| {
-                        codes
-                            .iter()
-                            .filter_map(|code| code.as_str().map(str::to_owned))
-                            .collect()
-                    }),
-            },
-            None => Self {
-                status: "unknown".to_owned(),
-                counts: serde_json::json!({}),
-                warnings: Vec::new(),
-            },
-        })
-    }
-}
-
 /// The subjects a projection could not announce, by kind.
 ///
 /// A subject that cannot be projected (a row with no parser stamp, a message with no usable
@@ -388,15 +344,9 @@ impl ImportProjection<'_> {
         {
             announced += self.enqueue(transaction, &fact, &mut omitted).await?;
         }
-        // An omission alone is reason enough to re-announce the head: it is the only place the
-        // loss is visible.
-        if announced == 0 && !self.head_always && omitted.is_empty() {
-            return Ok(omitted);
-        }
-
         let head = self.head(owner, provider, source_export, imported_at, counts, omitted)?;
-        // A repeated reparse of an archive with the same omissions would announce the same gaps
-        // again; only a change in what the head says is worth an event.
+        // What the archive lacks is visible on the head only, so a reparse that finds another
+        // completeness or loses a subject announces it, and one that finds the same does not.
         if announced == 0 && !self.head_always && head_already_announced(transaction, &head).await?
         {
             return Ok(omitted);

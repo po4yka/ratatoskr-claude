@@ -295,12 +295,14 @@ async fn a_newer_parser_corrects_the_text_of_the_current_content() {
     let facts = setup.facts().await;
     setup.finish().await;
 
-    assert_eq!(history, ["m-1<: hi", "m-2<m-1: branch"]);
-    assert_eq!(current, ["m-1<: hi again", "m-2<m-1: branch"]);
+    // No other archive has the second message, so its newer reading counts.
+    assert_eq!(history, ["m-1<: hi", "m-2<m-1: branch again"]);
+    assert_eq!(current, ["m-1<: hi again", "m-2<m-1: branch again"]);
     assert_eq!(
         facts,
         [
             "ai_archive.conversation.added.v1 Before",
+            "ai_archive.conversation.updated.v1 After",
             "ai_archive.conversation.updated.v1 After",
             "ai_archive.conversation.updated.v1 After again"
         ]
