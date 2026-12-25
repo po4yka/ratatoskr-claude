@@ -276,6 +276,14 @@ fn prose_parts(kind: &str, text: &str) -> Vec<AiContentPart> {
     parts
 }
 
+/// The text of a field that the contract has once: the start of it when it is too long, and nothing
+/// for an empty text.
+pub(super) fn field_text(text: &str) -> Option<AiText> {
+    let text = representable(text);
+    let start = split_long(&text).map_or(text.as_str(), |(start, _)| start);
+    AiText::parse(start).ok()
+}
+
 /// The next part of a text that one part cannot hold, and what comes after it.
 ///
 /// The cut is after the last white space that fits, because a reader puts a line break between two
