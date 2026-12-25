@@ -11,10 +11,15 @@
 )]
 
 use std::io::Read as _;
-use std::process::{Command, Stdio};
+use std::net::SocketAddr;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[allow(dead_code, reason = "each file uses a part of the shared helper")]
+mod running;
+
 use ratatoskr_claude_archive::blob_store::scratch;
+use running::Running;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ratatoskr-claude-archive");
 fn test_database_url() -> String {
@@ -26,89 +31,34 @@ fn test_database_url() -> String {
         .unwrap_or_else(|_| "postgres://claude:claude@127.0.0.1:5438/claude".to_owned())
 }
 
-/// The operator port of a test, from 20000 to 31999.
-///
-/// The process id tells parallel test binaries apart, and `slot` the tests of one binary. The ports
-/// are below 32768, where Linux begins to give ports to outgoing connections: a listener cannot bind
-/// a port that a connection to the database holds.
-fn listen_port(slot: u16) -> u16 {
-    20_000 + u16::try_from(std::process::id() % 3_000).unwrap_or(0) * 4 + slot * 2
-}
-
-/// The receipt listener's port, next to the operator port.
-fn receipt_port(slot: u16) -> u16 {
-    listen_port(slot) + 1
-}
-
-fn valid_environment(
-    slot: u16,
-    listen_address: String,
-    blob_root: &std::path::Path,
-) -> Vec<(String, String)> {
-    vec![
-        (
-            "RATATOSKR__ADMIN__LISTEN_ADDRESS".to_owned(),
-            listen_address,
-        ),
-        (
-            "RATATOSKR__RECEIPT__LISTEN_ADDRESS".to_owned(),
-            format!("127.0.0.1:{}", receipt_port(slot)),
-        ),
-        (
-            "RATATOSKR__STORAGE__BLOB_ROOT".to_owned(),
-            blob_root.display().to_string(),
-        ),
-        (
-            "RATATOSKR__STORAGE__DATABASE_URL".to_owned(),
-            test_database_url(),
-        ),
-    ]
-}
-
-struct RunningService {
-    child: std::process::Child,
-    port: u16,
+/// The service on the shared database of the compose file, with a blob store of its own.
+struct BootedService {
+    running: Running,
     blob_root: std::path::PathBuf,
 }
 
-impl Drop for RunningService {
+impl Drop for BootedService {
     fn drop(&mut self) {
-        let _ignored = self.child.kill();
-        let _ignored = self.child.wait();
-        let _ignored = std::fs::remove_dir_all(&self.blob_root);
+        self.running.end();
+        scratch::remove(&self.blob_root);
     }
 }
 
-fn start_service(slot: u16) -> RunningService {
-    let port = listen_port(slot);
+fn start_service() -> BootedService {
     let blob_root = scratch::temp_root("boot");
-    let child = Command::new(BIN)
-        .envs(valid_environment(
-            slot,
-            format!("127.0.0.1:{port}"),
-            &blob_root,
-        ))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the service binary spawns");
-    RunningService {
-        child,
-        port,
-        blob_root,
-    }
+    let running = Running::start(&blob_root, &test_database_url(), &[]);
+    BootedService { running, blob_root }
 }
 
 /// GET a health path, returning status and body when the server answers.
-fn get_health(port: u16, path: &str) -> Option<(u16, String)> {
+fn get_health(address: SocketAddr, path: &str) -> Option<(u16, String)> {
     use std::io::Write as _;
 
-    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+    let mut stream = std::net::TcpStream::connect(address).ok()?;
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("the read timeout applies");
-    let request =
-        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).ok()?;
     let mut response = String::new();
     stream.read_to_string(&mut response).ok()?;
@@ -119,10 +69,15 @@ fn get_health(port: u16, path: &str) -> Option<(u16, String)> {
     Some((status, body))
 }
 
-fn wait_for_status(port: u16, path: &str, expected: u16, deadline: Duration) -> Option<String> {
+fn wait_for_status(
+    address: SocketAddr,
+    path: &str,
+    expected: u16,
+    deadline: Duration,
+) -> Option<String> {
     let start = Instant::now();
     while start.elapsed() < deadline {
-        if let Some((status, body)) = get_health(port, path)
+        if let Some((status, body)) = get_health(address, path)
             && status == expected
         {
             return Some(body);
@@ -135,24 +90,25 @@ fn wait_for_status(port: u16, path: &str, expected: u16, deadline: Duration) -> 
 #[test]
 fn boots_serves_health_and_drains_on_sigterm() {
     // The compose database must be up for this test.
-    let mut service = start_service(0);
+    let mut service = start_service();
+    let operator = service.running.operator;
 
-    let live_body = wait_for_status(service.port, "/health/live", 200, Duration::from_secs(30))
-        .expect("the service reaches liveness within the boot window");
+    let live_body = wait_for_status(operator, "/health/live", 200, Duration::from_secs(30))
+        .unwrap_or_else(|| service.running.fail("the service is not live"));
     assert!(
         live_body.contains("\"state\":\"live\""),
         "liveness names its state"
     );
 
-    let ready_body = wait_for_status(service.port, "/health/ready", 200, Duration::from_secs(30))
-        .expect("readiness turns green once dependencies answer");
+    let ready_body = wait_for_status(operator, "/health/ready", 200, Duration::from_secs(30))
+        .unwrap_or_else(|| service.running.fail("the service is not ready"));
     assert!(
         ready_body.contains("\"database\":\"pass\"") || ready_body.contains("\"state\":\"pass\""),
         "readiness carries passing component checks"
     );
 
     // SIGTERM: graceful drain, exit code 0.
-    let pid = service.child.id();
+    let pid = service.running.process.id();
     let signaled = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
         .status()
@@ -161,11 +117,7 @@ fn boots_serves_health_and_drains_on_sigterm() {
 
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if let Some(status) = service
-            .child
-            .try_wait()
-            .expect("the child status is readable")
-        {
+        if let Some(status) = service.running.ended() {
             assert!(
                 status.code() == Some(0),
                 "a clean drain exits 0, got: {status:?}"
@@ -189,15 +141,15 @@ fn boots_serves_health_and_drains_on_sigterm() {
 /// refusing the other's routes.
 #[test]
 fn serves_the_receipt_and_the_operator_plane_on_separate_listeners() {
-    let service = start_service(1);
-    let receipt = receipt_port(1);
+    let service = start_service();
+    let (operator, receipt) = (service.running.operator, service.running.receipt);
 
-    wait_for_status(service.port, "/health/ready", 200, Duration::from_secs(30))
-        .expect("the operator plane reaches readiness");
+    wait_for_status(operator, "/health/ready", 200, Duration::from_secs(30))
+        .unwrap_or_else(|| service.running.fail("the operator plane is not ready"));
     let capabilities = wait_for_status(receipt, "/v1/capabilities", 200, Duration::from_secs(10))
-        .expect("the receipt listener answers its capability probe");
+        .unwrap_or_else(|| service.running.fail("the receipt listener does not answer"));
     let operator_on_receipt = get_health(receipt, "/health/live");
-    let capability_on_operator = get_health(service.port, "/v1/capabilities");
+    let capability_on_operator = get_health(operator, "/v1/capabilities");
 
     assert!(
         capabilities.contains("\"service\":\"claude\"")

@@ -6,12 +6,16 @@
     reason = "integration-test scaffolding: a failed setup step must fail the test loudly"
 )]
 
-use std::process::{Child, Command, ExitStatus, Stdio};
+#[allow(dead_code, reason = "each file uses a part of the shared helper")]
+mod running;
+
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use ratatoskr_claude_archive::blob_store::scratch;
 use ratatoskr_claude_archive::test_support::{Broker, TestDatabase, database_url};
+use running::Running;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 
@@ -21,24 +25,15 @@ const CANCELS: &str = "ratatoskr_claude_operation_cancels";
 const PATIENCE: Duration = Duration::from_secs(45);
 
 struct Service {
-    process: Child,
+    running: Running,
     db: TestDatabase,
     broker: Broker,
     root: std::path::PathBuf,
-    port: u16,
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a loopback port is free")
-        .port()
 }
 
 impl Drop for Service {
     fn drop(&mut self) {
-        let _ended = self.process.kill();
-        let _reaped = self.process.wait();
+        self.running.end();
         scratch::remove(&self.root);
     }
 }
@@ -53,38 +48,25 @@ impl Service {
             .expect("the streams are provisioned");
         let db = TestDatabase::create().await.expect("a disposable database");
         let root = scratch::temp_root(label);
-        let port = free_port();
-        let process = Command::new(env!("CARGO_BIN_EXE_ratatoskr-claude-archive"))
-            .env_clear()
-            .env(
-                "RATATOSKR__ADMIN__LISTEN_ADDRESS",
-                format!("127.0.0.1:{port}"),
-            )
-            .env(
-                "RATATOSKR__RECEIPT__LISTEN_ADDRESS",
-                format!("127.0.0.1:{}", free_port()),
-            )
-            .env("RATATOSKR__STORAGE__BLOB_ROOT", &root)
-            .env("RATATOSKR__STORAGE__DATABASE_URL", database_url(db.name()))
-            .env(
-                "RATATOSKR__RECEIPT__PLATFORM_ACCOUNTS",
-                format!("{}={}", Uuid::now_v7(), Uuid::now_v7()),
-            )
-            .env("RATATOSKR__RECEIPT__EVENT_BUS_URL", broker.url())
-            .env(
-                "RATATOSKR__RECEIPT__EVENT_BUS_NKEY_SEED_PATH",
-                &broker.service_seed,
-            )
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("the service starts");
+        let seed = broker.service_seed.display().to_string();
+        let accounts = format!("{}={}", Uuid::now_v7(), Uuid::now_v7());
+        let running = Running::start(
+            &root,
+            &database_url(db.name()),
+            &[
+                ("RATATOSKR__RECEIPT__PLATFORM_ACCOUNTS", accounts.as_str()),
+                ("RATATOSKR__RECEIPT__EVENT_BUS_URL", &broker.url()),
+                (
+                    "RATATOSKR__RECEIPT__EVENT_BUS_NKEY_SEED_PATH",
+                    seed.as_str(),
+                ),
+            ],
+        );
         Self {
-            process,
+            running,
             db,
             broker,
             root,
-            port,
         }
     }
 
@@ -122,7 +104,7 @@ impl Service {
 
     /// The status and the body of a health route, or `None` while nothing listens.
     async fn health(&self, path: &str) -> Option<(u16, String)> {
-        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", self.port))
+        let mut stream = tokio::net::TcpStream::connect(self.running.operator)
             .await
             .ok()?;
         let request =
@@ -150,13 +132,13 @@ impl Service {
     }
 
     fn ended(&mut self) -> Option<ExitStatus> {
-        self.process.try_wait().expect("the process is readable")
+        self.running.ended()
     }
 
     /// Stops the process as systemd does and returns its exit code.
     async fn stop(&mut self) -> Option<i32> {
         let sent = Command::new("kill")
-            .args(["-TERM", &self.process.id().to_string()])
+            .args(["-TERM", &self.running.process.id().to_string()])
             .status()
             .expect("the signal is sent");
         assert!(sent.success());
@@ -183,12 +165,19 @@ async fn a_lost_durable_withdraws_readiness_until_edge_provisions_it_again() {
     service.provision(CANCELS).await;
     let recovered = service.wait(StatusCode::OK, CANCELS).await;
     let exit = service.stop().await;
+    let log = service.running.log();
 
-    assert!(waiting, "not ready while Edge has not provisioned anything");
-    assert!(started, "ready with both durables");
+    assert!(
+        waiting,
+        "not ready while Edge has not provisioned anything: {log}"
+    );
+    assert!(started, "ready with both durables: {log}");
     assert!(withdrawn, "not ready without the durable: {ended:?}");
     assert_eq!(ended, None, "the process goes on");
-    assert!(recovered, "ready again without a restart of the process");
+    assert!(
+        recovered,
+        "ready again without a restart of the process: {log}"
+    );
     assert_eq!(exit, Some(0));
 }
 
@@ -223,13 +212,14 @@ async fn an_event_that_can_never_be_published_withdraws_readiness_and_ends_nothi
         .expect("the broken event is removed");
     let recovered = service.wait(StatusCode::OK, "outbox").await;
     let exit = service.stop().await;
+    let log = service.running.log();
 
-    assert!(started);
+    assert!(started, "{log}");
     assert!(
         withdrawn,
         "not ready while an event cannot go out: {ended:?}"
     );
     assert_eq!(live.map(|(status, _)| status), Some(200));
-    assert!(recovered, "ready again when the event is gone");
+    assert!(recovered, "ready again when the event is gone: {log}");
     assert_eq!(exit, Some(0));
 }
