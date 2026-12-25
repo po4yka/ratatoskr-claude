@@ -268,6 +268,7 @@ pub struct PrivacyDeletionPlanner {
 pub struct PrivacyDeletionExecutor {
     pool: PgPool,
     erase_gate: Option<EraseGate>,
+    max_event_bytes: usize,
 }
 
 /// Blocking seam that lets a test hold the eraser between two steps of one blob.

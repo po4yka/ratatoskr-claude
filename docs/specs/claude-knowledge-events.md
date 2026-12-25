@@ -31,8 +31,23 @@ stops the publisher and the process.
   its outcome, both with the provider id when there is one. Any other block goes out as an unknown part
   `withheld_part` with its `source_kind` and `byte_size`. The archive keeps the content, which can be larger than
   a fact may be. An `unknown` part travels verbatim.
-- Facts are built one subject at a time, and a conversation whose text alone is over the event limit is not
-  loaded. The archive-imported fact is written last and carries the earliest time, so it is published first.
+- The text of an attachment goes out as a `text` part in the place of the attachment, so after the own text of its message.
+  The first line is `Attachment: ` and the file name, or `Attachment without a name`. It tells a document from the
+  words of the owner. A control character of the text or the name becomes a space, except a tab or a line break of the text.
+  An attachment without text goes out as a `withheld_part`. The text of thinking, tool calls and tool results
+  never goes out.
+- One `text` part holds at most 65536 bytes, its first line included. A longer attachment is cut at a character, and a
+  `withheld_part` with the size of the rest follows. It is cut and not left out, because the start says what the document
+  is. It is not split into more parts, because one document would then outweigh its conversation.
+- When the fact is over the event limit, the text of the largest attachment goes first, then of the next one, until the
+  fact fits. Of two equal ones the later goes. A `withheld_part` with the size of the whole block takes its place. A fact
+  with attachments keeps 4096 bytes free for its envelope. The same conversation therefore gives the same fact in an
+  import, in a reparse and after a deletion.
+- An operation whose facts miss some text of an attachment warns `ai_archive.attachments.too_large`. The completeness
+  and the gaps do not change, because the archive holds the text and the conversation is announced.
+- Facts are built one subject at a time, and a conversation whose own text alone is over the event limit is not
+  loaded. The text of its attachments does not count there, and no more of it is read than one fact can hold. The
+  archive-imported fact is written last and carries the earliest time, so it is published first.
 - An Artifact has one identity per account and scope, for message, conversation, project and unscoped
   Artifacts alike. A later export observes the existing row.
 - A subject that cannot be projected, for example an Artifact without verified bytes, gets no fact. The import
@@ -111,7 +126,8 @@ revision this service published. The link never replaces evidence and never make
 Planned: the store for these links exists, but the process does not consume the fact yet.
 
 Tests: `crates/claude-archive/tests/events.rs`, `crates/claude-archive/tests/contract_projection.rs`,
-`crates/claude-archive/tests/projection_subjects.rs`, `crates/claude-archive/tests/artifact_identity.rs`,
+`crates/claude-archive/tests/projection_subjects.rs`, `crates/claude-archive/tests/attachment_facts.rs`,
+`crates/claude-archive/tests/artifact_identity.rs`,
 `crates/claude-archive/tests/operation_outbox.rs`, `crates/claude-archive/tests/pump_health.rs`,
 `crates/claude-archive/tests/inbox_prefix.rs`, `crates/claude-archive/tests/stream_sequence.rs`,
 `crates/claude-archive/tests/stream_erasure_in_flight.rs`,

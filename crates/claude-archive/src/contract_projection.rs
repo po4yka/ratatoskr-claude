@@ -32,7 +32,9 @@ use sha2::{Digest as _, Sha256};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+mod attachments;
 mod loaders;
+mod messages;
 mod reannounce;
 
 use crate::events::contract_blob_ref;
@@ -71,6 +73,9 @@ pub(crate) struct Omitted {
     /// Facts whose serialized envelope is larger than the configured event limit. They are never
     /// enqueued and never truncated or split (XR-021 CONTRACTS.md R2-04 rule 4).
     pub(crate) too_large: u64,
+    /// Conversations that were announced without some text of their attachments. No subject is
+    /// lost, so this names no gap.
+    pub(crate) attachments: u64,
 }
 
 impl Omitted {
@@ -314,6 +319,7 @@ impl ImportProjection<'_> {
                 &provider,
                 &mut omitted,
                 Some(&[conversation_id]),
+                self.max_event_bytes,
             )
             .await?;
             for conversation in loaded {
@@ -357,7 +363,7 @@ impl ImportProjection<'_> {
     }
 
     /// Enqueues one fact and returns how many were enqueued. A fact over the event limit is counted
-    /// in `omitted` instead: it is never truncated or split. The publish-time check in the pump
+    /// in `omitted` instead. Only the text of attachments is ever left out of a fact. The publish-time check in the pump
     /// stays as the backstop for a broker whose limit is lower than the configured one.
     async fn enqueue(
         &self,

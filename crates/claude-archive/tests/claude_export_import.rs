@@ -560,7 +560,7 @@ async fn a_run_that_cannot_finish_yet_does_not_block_the_next_one() {
 }
 
 #[tokio::test]
-async fn facts_carry_the_prose_and_name_other_blocks_without_their_content() {
+async fn facts_carry_the_prose_and_the_attachments_and_only_name_other_blocks() {
     let setup = Setup::new("claude-export-facts").await;
     let mut asked = message("m-1", None, "human", &json!([text("Read this")]));
     asked["attachments"] = json!([{"file_name": "soil.txt", "extracted_content": "Clay-body"}]);
@@ -604,12 +604,8 @@ async fn facts_carry_the_prose_and_name_other_blocks_without_their_content() {
         .map(|(_, envelope)| envelope.to_string())
         .expect("the conversation fact exists");
     assert!(fact.contains("Clay is heavy.") && fact.contains("web_search"));
-    for private in [
-        "Clay-body",
-        "hidden-thought",
-        "private-query",
-        "long-output",
-    ] {
+    assert!(fact.contains("Clay-body"), "{fact}");
+    for private in ["hidden-thought", "private-query", "long-output"] {
         assert!(!fact.contains(private), "{private} stays in the archive");
     }
 }

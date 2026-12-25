@@ -174,7 +174,7 @@ impl PrivacyDeletionExecutor {
             request_id,
             &archives,
             removed_at,
-            &erasure,
+            (&erasure, self.max_event_bytes),
         )
         .await?;
         super::tombstones::purge_facts_of_deleted_archives(&mut transaction, &erasure, &archives)

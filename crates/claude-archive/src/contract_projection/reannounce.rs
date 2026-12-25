@@ -8,6 +8,7 @@
 //! tombstone so the pump publishes it afterwards.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::loaders::{
     ARCHIVE_IMPORTED, ARTIFACT_ADDED, ARTIFACT_UPDATED, ArtifactScope, CONVERSATION_ADDED,
@@ -42,10 +43,13 @@ pub(crate) struct Deletion<'a> {
     /// The request on whose behalf published facts that are replaced or dropped are erased from
     /// the stream (XR-021 CONTRACTS.md R5-12 rule 3).
     pub(crate) erasure: &'a ErasureRequest,
+    /// The largest serialized envelope of a fact.
+    pub(crate) max_event_bytes: usize,
 }
 
 /// What a fact needs to name the retained export it is announced under.
 struct RetainedImport {
+    export_id: Uuid,
     archive_id: Uuid,
     /// The Platform user the retained archive was announced under (XR-021 CONTRACTS.md R5-06
     /// rule 3), read from the ledger and never from the configured mapping.
@@ -94,6 +98,7 @@ impl RetainedImport {
         .await?
         .flatten();
         Ok(Some(Self {
+            export_id,
             archive_id,
             owner,
             source_export: contract_blob_ref(&raw)?,
@@ -118,6 +123,44 @@ impl RetainedImport {
             parser_version: stamp.1,
             extensions: Extensions::new(),
         }
+    }
+
+    /// Loads one conversation as it is announced now. They are loaded one at a time, because
+    /// together they can be larger than the memory of the process.
+    async fn conversation(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        deletion: &Deletion<'_>,
+        provider: &AiProvider,
+        conversation_id: Uuid,
+    ) -> Result<Option<AiConversation>, ReparseError> {
+        let loaded = load_conversations(
+            transaction,
+            self.export_id,
+            self.owner,
+            provider,
+            &mut Omitted::default(),
+            Some(&[conversation_id]),
+            deletion.max_event_bytes,
+        )
+        .await?;
+        Ok(loaded.into_iter().next())
+    }
+
+    fn conversation_fact(
+        &self,
+        provider: &AiProvider,
+        conversation: AiConversation,
+    ) -> ArchiveEventFact {
+        let stamp = (
+            conversation.parser_name.clone(),
+            conversation.parser_version.clone(),
+        );
+        ArchiveEventFact::ConversationUpdated(AiConversationUpdated {
+            import_provenance: self.provenance(provider, stamp),
+            conversation,
+            extensions: Extensions::new(),
+        })
     }
 }
 
@@ -219,19 +262,51 @@ pub(crate) async fn reannounce(
         return Ok(0);
     }
     let provider = claude()?;
-    let mut facts = projects(transaction, deletion, &provider, &survivors.projects).await?;
-    for (announced, outdated) in [
-        conversations(transaction, deletion, &provider, &survivors.conversations).await?,
-        artifacts(transaction, deletion, &provider, &survivors.artifacts).await?,
-    ] {
-        facts.extend(announced);
-        drop_published_fact_rows(transaction, deletion.erasure, &outdated).await?;
+    let mut queue = Queue {
+        deletion,
+        enqueued: 0,
+    };
+    for fact in projects(transaction, deletion, &provider, &survivors.projects).await? {
+        queue.push(transaction, &fact).await?;
     }
-    for (ordinal, fact) in facts.iter().enumerate() {
-        let at = after(transaction, deletion.tombstoned_at, ordinal).await?;
-        ArchiveOutbox::enqueue_again_in(transaction, fact, at, deletion.erasure).await?;
+    let (again, outdated) =
+        conversations(transaction, deletion, &provider, &survivors.conversations).await?;
+    drop_published_fact_rows(transaction, deletion.erasure, &outdated).await?;
+    for (import, conversation_id) in again {
+        let loaded = import
+            .conversation(transaction, deletion, &provider, conversation_id)
+            .await?;
+        if let Some(conversation) = loaded {
+            let fact = import.conversation_fact(&provider, conversation);
+            queue.push(transaction, &fact).await?;
+        }
     }
-    Ok(facts.len())
+    let (facts, outdated) =
+        artifacts(transaction, deletion, &provider, &survivors.artifacts).await?;
+    drop_published_fact_rows(transaction, deletion.erasure, &outdated).await?;
+    for fact in facts {
+        queue.push(transaction, &fact).await?;
+    }
+    Ok(queue.enqueued)
+}
+
+/// The facts of one deletion, stamped in the order in which they are enqueued.
+struct Queue<'a> {
+    deletion: &'a Deletion<'a>,
+    enqueued: usize,
+}
+
+impl Queue<'_> {
+    async fn push(
+        &mut self,
+        transaction: &mut Transaction<'_, Postgres>,
+        fact: &ArchiveEventFact,
+    ) -> Result<(), ReparseError> {
+        let at = after(transaction, self.deletion.tombstoned_at, self.enqueued).await?;
+        ArchiveOutbox::enqueue_again_in(transaction, fact, at, self.deletion.erasure).await?;
+        self.enqueued += 1;
+        Ok(())
+    }
 }
 
 async fn projects(
@@ -264,8 +339,8 @@ async fn projects(
     Ok(facts)
 }
 
-/// The conversation facts to announce again, and the earlier facts of the conversations whose
-/// latest fact no longer says what the restored row says.
+/// The conversations to announce again with the export that names each, and the earlier facts of
+/// those whose latest fact no longer says what the restored row says.
 ///
 /// A conversation is announced again when its latest fact names a deleted archive, and also when
 /// that fact, under a retained archive, differs from the restored conversation: messages that the
@@ -282,24 +357,21 @@ async fn conversations(
     deletion: &Deletion<'_>,
     provider: &AiProvider,
     ids: &[Uuid],
-) -> Result<(Vec<ArchiveEventFact>, Vec<Uuid>), ReparseError> {
-    let mut facts = Vec::new();
+) -> Result<(Vec<(Arc<RetainedImport>, Uuid)>, Vec<Uuid>), ReparseError> {
+    let mut again = Vec::new();
     let mut stale = Vec::new();
-    let mut omitted = Omitted::default();
     for (export_id, ids) in earliest_retained(transaction, "conversation", ids).await? {
         let Some(import) = RetainedImport::load(transaction, export_id, deletion).await? else {
             continue;
         };
-        let records = load_conversations(
-            transaction,
-            export_id,
-            import.owner,
-            provider,
-            &mut omitted,
-            Some(&ids),
-        )
-        .await?;
-        for conversation in records {
+        let import = Arc::new(import);
+        for id in ids {
+            let loaded = import
+                .conversation(transaction, deletion, provider, id)
+                .await?;
+            let Some(conversation) = loaded else {
+                continue;
+            };
             let aggregate = conversation.ai_conversation_id.as_entity_ref().to_string();
             let latest = latest_envelope(
                 transaction,
@@ -340,20 +412,10 @@ async fn conversations(
                     .await?,
                 );
             }
-            let stamp = (
-                conversation.parser_name.clone(),
-                conversation.parser_version.clone(),
-            );
-            facts.push(ArchiveEventFact::ConversationUpdated(
-                AiConversationUpdated {
-                    import_provenance: import.provenance(provider, stamp),
-                    conversation,
-                    extensions: Extensions::new(),
-                },
-            ));
+            again.push((Arc::clone(&import), id));
         }
     }
-    Ok((facts, stale))
+    Ok((again, stale))
 }
 
 /// The Artifact facts to announce again, and the earlier facts they replace, as for

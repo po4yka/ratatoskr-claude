@@ -19,7 +19,16 @@ impl PrivacyDeletionExecutor {
         Self {
             pool,
             erase_gate: None,
+            max_event_bytes: crate::config::DEFAULT_MAX_EVENT_BYTES,
         }
+    }
+
+    /// Sets the largest envelope of a fact, which decides how much text of attachments the
+    /// conversations that stay are announced with. It has to be the limit of the imports.
+    #[must_use]
+    pub const fn with_max_event_bytes(mut self, max_event_bytes: usize) -> Self {
+        self.max_event_bytes = max_event_bytes;
+        self
     }
 
     /// Parks the eraser at `gate` for every blob it erases.
