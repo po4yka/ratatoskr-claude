@@ -28,13 +28,14 @@ async fn a_new_start_erases_an_old_blob_that_no_row_names() {
         .expect("the database looks old");
     let root = scratch::temp_root("sweep-start");
     let store = BlobStore::open(&root).expect("the blob store opens");
+    let now = SystemTime::now(); // wall-clock: the real process compares file times with it
     let left = |text: &[u8], hours: u64| {
         let media_type = MediaType::parse("text/plain").expect("a media type");
         let blob = store.store(media_type, text).expect("the bytes are stored");
         let (folder, name) = blob.digest_hex.split_at(2);
         let path = root.join("sha256").join(folder).join(name);
         std::fs::File::open(&path)
-            .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_hours(hours)))
+            .and_then(|file| file.set_modified(now - Duration::from_hours(hours)))
             .expect("the file gets its age");
         path
     };

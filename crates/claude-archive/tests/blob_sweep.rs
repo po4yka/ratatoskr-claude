@@ -37,8 +37,9 @@ fn path_of(setup: &Setup, digest: &str) -> PathBuf {
 
 /// Makes a file look as if it was written `age` ago.
 fn age(path: &std::path::Path, age: Duration) -> bool {
+    let now = SystemTime::now(); // wall-clock: the file system gives every new file this time
     std::fs::File::open(path)
-        .and_then(|file| file.set_modified(SystemTime::now() - age))
+        .and_then(|file| file.set_modified(now - age))
         .is_ok()
 }
 
