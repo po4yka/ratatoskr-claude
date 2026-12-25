@@ -29,7 +29,8 @@ with a [privacy deletion](privacy-deletion.md).
 - A record that has started is finished first, so the size of a conversation sets the delay. A conversation of 65 MiB
   took 11 seconds in a release build.
 - While the raw archive is checked and hashed the import counts as waiting.
-- When the process ends between the rollback and the erasure, the stored bytes stay without a row that names them.
+- When the process ends between the rollback and the erasure, [the daily pass](blob-store.md#blobs-that-no-row-names)
+  erases the stored bytes later.
 - The same archive can be [sent again](import-state.md#an-archive-that-is-sent-again). An operation that waits for that
   new import can be cancelled like any other.
 

@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -403,6 +404,7 @@ impl BlobStore {
     ) -> Result<BlobRef, StoreError> {
         let target = self.path_for_digest(digest_hex);
         if target.exists() {
+            Self::renew(&target)?;
             // Deduplicate only when the resident bytes really are these bytes;
             // anything else under the key is foreign content that must never
             // be replaced.
@@ -424,6 +426,7 @@ impl BlobStore {
             }
             // Another writer placed an object here first. It is acceptable
             // only when it is exactly these bytes.
+            Self::renew(&target)?;
             let matching = Self::verify_resident(&target, length, digest_hex)?;
             if !matching {
                 return Err(StoreError::Collision {
@@ -433,6 +436,95 @@ impl BlobStore {
         }
 
         Ok(Self::reference(media_type, digest_hex, length))
+    }
+
+    /// Makes a resident object as old as one that is written now, because the caller has no row for
+    /// it yet and [`BlobSweeper`](crate::blob_sweep::BlobSweeper) goes by the age.
+    fn renew(target: &Path) -> Result<(), StoreError> {
+        fs::File::open(target)?.set_modified(SystemTime::now())?;
+        Ok(())
+    }
+
+    /// When the bytes under `digest_hex` were stored last.
+    pub(crate) fn written_at(&self, digest_hex: &str) -> Result<SystemTime, StoreError> {
+        Ok(fs::symlink_metadata(self.path_for_digest(digest_hex))?.modified()?)
+    }
+
+    /// The folders of the objects, each named by the first two digits of their digests.
+    pub(crate) fn folders(&self) -> Result<Listing<String>, StoreError> {
+        let mut listing = Listing::default();
+        for entry in fs::read_dir(self.root.join("sha256"))? {
+            let entry = entry?;
+            match entry.file_name().into_string() {
+                Ok(name) if is_lower_hex(&name, 2) && entry.file_type()?.is_dir() => {
+                    listing.names.push(name);
+                }
+                _ => listing.unrecognized += 1,
+            }
+        }
+        Ok(listing)
+    }
+
+    /// The digest of each object in one of [`Self::folders`], and when it was stored last.
+    pub(crate) fn objects(
+        &self,
+        folder: &str,
+    ) -> Result<Listing<(String, SystemTime)>, StoreError> {
+        let mut listing = Listing::default();
+        for entry in fs::read_dir(self.root.join("sha256").join(folder))? {
+            let entry = entry?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                // Erased since the folder was read.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            match entry.file_name().into_string() {
+                Ok(name) if is_lower_hex(&name, 62) && metadata.is_file() => listing
+                    .names
+                    .push((format!("{folder}{name}"), metadata.modified()?)),
+                _ => listing.unrecognized += 1,
+            }
+        }
+        Ok(listing)
+    }
+
+    /// Whether the object under `digest_hex` begins like a ZIP, as every raw archive does. The store
+    /// keeps no media type.
+    pub(crate) fn is_zip(&self, digest_hex: &str) -> Result<bool, StoreError> {
+        let mut head = Vec::new();
+        fs::File::open(self.path_for_digest(digest_hex))?
+            .take(4)
+            .read_to_end(&mut head)?;
+        Ok(matches!(head.as_slice(), b"PK\x03\x04" | b"PK\x05\x06"))
+    }
+
+    /// Erases the staging files that were not written since `limit`, and returns their number and
+    /// that of the files with a foreign name. Nothing reads a staging file after a restart, and a
+    /// running upload writes to its own all the time.
+    pub(crate) fn erase_staging(&self, limit: SystemTime) -> Result<(u64, u64), StoreError> {
+        let (mut erased, mut unrecognized) = (0, 0);
+        for entry in fs::read_dir(self.root.join("staging"))? {
+            let entry = entry?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let ours = entry.file_name().to_str().is_some_and(|name| {
+                Uuid::try_parse(name.strip_prefix("probe-").unwrap_or(name)).is_ok()
+            });
+            if !ours || !metadata.is_file() {
+                unrecognized += 1;
+            } else if metadata.modified()? < limit {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => erased += 1,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok((erased, unrecognized))
     }
 
     /// The filesystem location of one digest inside this store.
@@ -550,6 +642,23 @@ impl BlobStore {
     }
 }
 
+/// The names in one folder of the store.
+#[derive(Debug)]
+pub(crate) struct Listing<T> {
+    pub(crate) names: Vec<T>,
+    /// How many entries have a name or a type that this store does not write.
+    pub(crate) unrecognized: u64,
+}
+
+impl<T> Default for Listing<T> {
+    fn default() -> Self {
+        Self {
+            names: Vec::new(),
+            unrecognized: 0,
+        }
+    }
+}
+
 fn split_digest(digest_hex: &str) -> (&str, &str) {
     let boundary = 2.min(digest_hex.len());
     digest_hex.split_at(boundary)
@@ -605,8 +714,12 @@ fn stage_stream(
 
 /// Whether `digest_hex` is 64 lowercase hexadecimal characters.
 fn is_canonical_sha256(digest_hex: &str) -> bool {
-    digest_hex.len() == 64
-        && digest_hex
+    is_lower_hex(digest_hex, 64)
+}
+
+fn is_lower_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }

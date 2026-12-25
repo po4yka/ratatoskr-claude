@@ -82,6 +82,8 @@ impl PrivacyDeletionExecutor {
             erase_released(&self.pool, blob_store, unused).await;
         }
         removed?;
+        // A sweep that looked before the rows named an evidence stored long ago can have erased it.
+        self.store_evidence(request_id, blob_store).await?;
         self.erase_bytes(request_id, blob_store, resolved_blobs)
             .await?;
         self.complete(request_id).await

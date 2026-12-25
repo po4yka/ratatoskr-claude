@@ -14,6 +14,7 @@ pub mod archive_inspection;
 pub mod artifact;
 pub mod blob_protocol;
 pub mod blob_store;
+pub mod blob_sweep;
 mod claude_export;
 pub mod completeness;
 pub mod config;

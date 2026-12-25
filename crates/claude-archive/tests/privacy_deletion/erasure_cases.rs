@@ -573,6 +573,8 @@ async fn tenant_deletion_retains_only_content_free_audit() {
     .expect("every owned table remains queryable for terminal residue inspection");
     let expected = PrivacyResidueSnapshot {
         nonempty_tables: BTreeSet::from([
+            // One row with the time when the database was created.
+            "database_origin".to_owned(),
             "outbox_events".to_owned(),
             "privacy_deletion_audits".to_owned(),
             "privacy_deletion_requests".to_owned(),

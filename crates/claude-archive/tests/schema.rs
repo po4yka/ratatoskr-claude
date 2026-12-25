@@ -18,7 +18,8 @@ use uuid::Uuid;
 use ratatoskr_claude_archive::test_support::TestDatabase;
 
 /// The tables the service owns, from the AGENTS.md conceptual data list.
-const OWNED_TABLES: [&str; 33] = [
+const OWNED_TABLES: [&str; 34] = [
+    "database_origin",
     "accounts",
     "organizations",
     "exports",

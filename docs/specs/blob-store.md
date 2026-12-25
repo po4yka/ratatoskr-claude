@@ -30,4 +30,39 @@ digest, the read fails with an integrity error.
   normalized asset or other remaining row references the address. A shared object stays, is recorded as
   `retain_shared`, and still verifies for the other tenant. See [privacy deletion](privacy-deletion.md).
 
-Tests: `crates/claude-archive/tests/blob_store.rs`, `crates/claude-archive/tests/privacy_deletion.rs`.
+## Blobs that no row names
+
+A process can end between the commit or the rollback of its work and the erasure of the bytes that the work left, and
+an erasure can fail. A deletion does not find such a blob, because no row names it. So the service looks through its
+store at every start and then every 24 hours.
+
+| File | Erased when |
+|---|---|
+| A blob that no row names | It was not written for 1 day |
+| A raw archive that no row names, which is any blob that begins like a ZIP | It was not written for 30 days |
+| A file of an upload in `staging` | It was not written for 1 day |
+| A blob from before the database was created | Never |
+| A file or a folder with a name that this store does not write | Never |
+
+- The month is the retention of a raw archive without a row. It is for a restore: after a backup is restored, the
+  database does not know the archives that came after the backup, and nothing can make them again. Everything else can
+  be read from its archive again. An operator who restores a backup has this time to copy the files or to send the
+  archives again.
+- `claude_archive.database_origin` holds the time when the database was created. A new database over an old store
+  erases nothing of it.
+- The pass reads the names of one folder at a time and looks up 100 blobs at once, without a lock. Those that no row
+  names go through the erasure protocol, 100 in one transaction at most. It takes the erasure gate alone and the lock
+  of each digest, and then looks at the rows and at the age again. So it waits for a running import, whatever the age of
+  its blobs.
+- One check decides whether a row names a blob, for the pass, a deletion and an import. It reads every column of the
+  schema that names one, the evidence of a deletion included. Only the items of a deletion do not count, because they
+  name what it erases.
+- Bytes that are stored again under an existing file make the file new.
+- An upload in progress writes to its file all the time, and nothing reads a staging file after a restart.
+- A damaged blob is not erased and is counted as failed. The pass goes on with the others.
+- Each pass logs `blob sweep finished` with the numbers `erased`, `erased_staging`, `raw_archives_without_row`, `failed`,
+  `unrecognized` and `older_than_database`, without a digest or a path. `claude_archive_swept_blobs_total` counts the
+  erased blobs. A pass that the database or the store stops logs `blob sweep deferred`, and the next one looks again.
+
+Tests: `crates/claude-archive/tests/blob_sweep.rs`, `services/claude-archive/tests/blob_sweep.rs`,
+`crates/claude-archive/tests/blob_store.rs`, `crates/claude-archive/tests/privacy_deletion.rs`.

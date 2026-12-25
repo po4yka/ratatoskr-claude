@@ -12,8 +12,8 @@ the root `schema.sql`.
   sources, conversations, messages, message relations, content parts, Artifacts and versions, assets,
   external references, backup-status audits, revisions, tombstones, completeness reports, export
   observations, entity versions, extracted artifacts, portable exports, privacy deletion requests, items and
-  audits, reparse runs, parser migration reports, announced subjects, Knowledge analysis links, outbox events and
-  the inbox.
+  audits, reparse runs, parser migration reports, announced subjects, Knowledge analysis links, outbox events,
+  the inbox and the time when the database was created.
 - `inbox` is the table of `ratatoskr-service-runtime`, copied without a change. The `outbox_events` table is this
   service's own.
 - Projects, conversations and Artifacts carry an explicit local backup status.

@@ -12,7 +12,8 @@
   `completeness_reports`, `backup_status_audits`, `tombstones`;
 - delivery: `outbox_events`, `announced_subjects`, `knowledge_analysis_links`, `inbox`;
 - operator work: `portable_exports`, `privacy_deletion_requests`, `privacy_deletion_items`,
-  `privacy_deletion_audits`, `reparse_runs`, `parser_migration_reports`.
+  `privacy_deletion_audits`, `reparse_runs`, `parser_migration_reports`;
+- the database itself: `database_origin`.
 
 A Compliance adapter would add its cursors and encrypted credentials. No such table exists today.
 

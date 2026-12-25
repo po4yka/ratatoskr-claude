@@ -60,6 +60,9 @@ A request moves `planned` → `purging` → `completed`. A crash at any point co
 - The audit's category counts match the inventory. What the audit may hold is in
   [the schema spec](claude-archive-schema.md).
 
+- A text that an import had failed to erase before is in no inventory. [The daily pass](blob-store.md#blobs-that-no-row-names)
+  erases it.
+
 ## Blob registration
 
 Whoever inserts the first row that references a digest takes the tenant lock, then the digest locks in
