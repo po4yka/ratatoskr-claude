@@ -73,8 +73,9 @@ stops the publisher and the process.
 
 ## Restatement
 
-Knowledge deletes what it holds when a user deletes an item from the library. When the user brings the item back, Knowledge
-asks for the present content again, because an import of unchanged content announces nothing.
+Knowledge deletes what it holds when a user deletes an item from the library. When the user brings the item back, Edge
+first calls `POST /internal/library/returns` of Knowledge and then the route below, because an import of unchanged content
+announces nothing.
 
 - `POST /internal/library/restatements` on the receipt listener takes
   `{"owner": "<uuid>", "family": "ai_archive_conversation", "source_id": "<uuid>"}`, or the family `ai_archive_project`.

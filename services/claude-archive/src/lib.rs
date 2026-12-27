@@ -214,7 +214,7 @@ pub fn admin_router(
 }
 
 /// Builds the private Platform receipt router, served on the receipt listener only, with the read
-/// routes that Edge calls for a user and the internal route that Knowledge calls.
+/// routes that Edge calls for a user and the internal route of a restatement.
 ///
 /// The receipt route and the capability probe share one sub-router, so the capability is
 /// advertised exactly while the receipt works, and the operator plane is never reachable on this

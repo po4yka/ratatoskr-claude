@@ -183,7 +183,7 @@ impl<'a> ArchiveOutbox<'a> {
         Self::enqueue_with(transaction, fact, occurred_at, Repeat::Keep).await
     }
 
-    /// Stores one event for an unchanged subject that Knowledge asked for, in a caller-owned
+    /// Stores one event for an unchanged subject that is stated again, in a caller-owned
     /// transaction. It stands beside every earlier event with the same payload, which stays because
     /// a deletion finds the stream copies through the rows.
     ///

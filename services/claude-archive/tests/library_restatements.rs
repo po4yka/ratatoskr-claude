@@ -319,6 +319,36 @@ async fn a_deletion_asks_edge_to_erase_every_copy_of_a_restated_source() {
 }
 
 #[tokio::test]
+async fn a_source_whose_first_archive_was_deleted_names_the_one_that_still_has_it() {
+    let setup = setup("restated-retained").await;
+    let first = one_talk("Soil", OLD, "An invented line");
+    let same = talk("c-1", "Soil", OLD, &[("m-1", "An invented line")]);
+    let beside = talk("c-2", "Seeds", OLD, &[("m-2", "Beside it")]);
+    let later = chats(&[same, beside]);
+    setup.import(&first).await;
+    let source = conversation(&setup).await;
+    setup.import(&later).await;
+    let (_, kept) = setup.export_of(&later).await;
+    setup.delete(&first).await;
+
+    let answer = restate(&owned(&setup), USER, CONVERSATION, source).await;
+    assert_eq!(answer, state("stated"));
+
+    let stated = facts(&setup, source).await.pop().expect("a fact");
+    let again: AiConversationUpdated = stated.payload_as().expect("the restated fact");
+    assert_eq!(again.import_provenance.ai_archive_id.0, kept);
+    let imported_at = setup
+        .texts(
+            "select envelope #>> '{payload,imported_at}' from claude_archive.outbox_events
+             where event_type = 'ai_archive.archive.imported.v1'",
+        )
+        .await;
+    let named = serde_json::to_value(again.import_provenance.imported_at).expect("an instant");
+    assert_eq!(json!(imported_at), json!([named]));
+    setup.finish().await;
+}
+
+#[tokio::test]
 async fn a_source_that_was_not_announced_to_this_user_is_unavailable() {
     // The account had no mapping when the archive arrived, so nothing of it was announced.
     let mut unmapped = setup("restated-unmapped").await;

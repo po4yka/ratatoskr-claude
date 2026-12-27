@@ -4,8 +4,8 @@
 
 Platform archive receipt (from a device or a browser session), import/retry/cancel/reparse, portable export, privacy delete, optional organization/Compliance cursor/pull commands, and operation context.
 
-`POST /internal/library/restatements` on the receipt listener, with which Knowledge on the same host asks for one unchanged
-[source again](specs/claude-knowledge-events.md#restatement). Edge does not proxy it.
+`POST /internal/library/restatements` on the receipt listener, with which Edge on the same host has one unchanged
+[source stated again](specs/claude-knowledge-events.md#restatement). No public path of Edge maps to it.
 
 ## Outbound
 
