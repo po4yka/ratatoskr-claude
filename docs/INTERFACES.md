@@ -4,6 +4,9 @@
 
 Platform archive receipt (from a device or a browser session), import/retry/cancel/reparse, portable export, privacy delete, optional organization/Compliance cursor/pull commands, and operation context.
 
+`POST /internal/library/restatements` on the receipt listener, with which Knowledge on the same host asks for one unchanged
+[source again](specs/claude-knowledge-events.md#restatement). Edge does not proxy it.
+
 ## Outbound
 
 Export/import/completeness, project/knowledge/conversation/Artifact/file/reference upsert, snapshot/access status, privacy-deletion, and Knowledge indexing events plus safe progress/results.

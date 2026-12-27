@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use super::loaders::{
     ARCHIVE_IMPORTED, ARTIFACT_ADDED, ARTIFACT_UPDATED, ArtifactScope, CONVERSATION_ADDED,
-    CONVERSATION_UPDATED, PROJECT_ADDED, PROJECT_UPDATED, fact_ids, load_artifacts,
+    CONVERSATION_UPDATED, PROJECT_ADDED, PROJECT_UPDATED, ProjectRecord, fact_ids, load_artifacts,
     load_conversations, load_projects, timestamp_text,
 };
 use super::*;
@@ -48,23 +48,24 @@ pub(crate) struct Deletion<'a> {
 }
 
 /// What a fact needs to name the retained export it is announced under.
-struct RetainedImport {
+pub(super) struct RetainedImport {
     export_id: Uuid,
     archive_id: Uuid,
     /// The Platform user the retained archive was announced under (XR-021 CONTRACTS.md R5-06
     /// rule 3), read from the ledger and never from the configured mapping.
-    owner: TenantRef,
+    pub(super) owner: TenantRef,
     source_export: ratatoskr_identifiers::BlobRef,
     imported_at: WireTimestamp,
 }
 
 impl RetainedImport {
     /// The retained export a survivor is announced under, or `None` when its archive was never
-    /// announced: Knowledge holds nothing for it, so there is nothing to repair.
-    async fn load(
+    /// announced: Knowledge holds nothing for it, so there is nothing to repair. `unannounced` is
+    /// the import time of an archive whose head is not stored.
+    pub(super) async fn load(
         transaction: &mut Transaction<'_, Postgres>,
         export_id: Uuid,
-        deletion: &Deletion<'_>,
+        unannounced: WireTimestamp,
     ) -> Result<Option<Self>, ReparseError> {
         let (archive_id, hash, byte_size): (Uuid, String, i64) = sqlx::query_as(
             "select ai_archive_id, encode(archive_hash, 'hex'), byte_size
@@ -104,7 +105,7 @@ impl RetainedImport {
             source_export: contract_blob_ref(&raw)?,
             imported_at: announced
                 .and_then(|value| WireTimestamp::parse(&value).ok())
-                .unwrap_or(deletion.tombstoned_at),
+                .unwrap_or(unannounced),
         }))
     }
 
@@ -127,12 +128,12 @@ impl RetainedImport {
 
     /// Loads one conversation as it is announced now. They are loaded one at a time, because
     /// together they can be larger than the memory of the process.
-    async fn conversation(
+    pub(super) async fn conversation(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
-        deletion: &Deletion<'_>,
         provider: &AiProvider,
         conversation_id: Uuid,
+        max_event_bytes: usize,
     ) -> Result<Option<AiConversation>, ReparseError> {
         let loaded = load_conversations(
             transaction,
@@ -141,13 +142,13 @@ impl RetainedImport {
             provider,
             &mut Omitted::default(),
             Some(&[conversation_id]),
-            deletion.max_event_bytes,
+            max_event_bytes,
         )
         .await?;
         Ok(loaded.into_iter().next())
     }
 
-    fn conversation_fact(
+    pub(super) fn conversation_fact(
         &self,
         provider: &AiProvider,
         conversation: AiConversation,
@@ -161,6 +162,19 @@ impl RetainedImport {
             conversation,
             extensions: Extensions::new(),
         })
+    }
+
+    pub(super) fn project_fact(
+        &self,
+        provider: &AiProvider,
+        record: ProjectRecord,
+    ) -> Result<ArchiveEventFact, ReparseError> {
+        Ok(ArchiveEventFact::ProjectUpdated(AiProjectUpdated {
+            import_provenance: self.provenance(provider, record.stamp),
+            content_digest: digest(&record.project)?,
+            project: record.project,
+            extensions: Extensions::new(),
+        }))
     }
 }
 
@@ -227,7 +241,7 @@ async fn repair<T: serde::de::DeserializeOwned + PartialEq>(
 /// A row holds one version, and an export presented it when its observation names the digest of
 /// the row. A record no retained export presented, which a restored row never is, falls back to
 /// the earliest retained export that observed it.
-async fn earliest_retained(
+pub(super) async fn earliest_retained(
     transaction: &mut Transaction<'_, Postgres>,
     kind: &str,
     ids: &[Uuid],
@@ -287,7 +301,12 @@ pub(crate) async fn reannounce(
     drop_published_fact_rows(transaction, deletion.erasure, &outdated).await?;
     for (import, conversation_id) in again {
         let loaded = import
-            .conversation(transaction, deletion, &provider, conversation_id)
+            .conversation(
+                transaction,
+                &provider,
+                conversation_id,
+                deletion.max_event_bytes,
+            )
             .await?;
         if let Some(conversation) = loaded {
             let fact = import.conversation_fact(&provider, conversation);
@@ -333,31 +352,27 @@ async fn projects(
     let mut stale = Vec::new();
     let mut omitted = Omitted::default();
     for (export_id, ids) in earliest_retained(transaction, "project", ids).await? {
-        let Some(import) = RetainedImport::load(transaction, export_id, deletion).await? else {
+        let Some(import) =
+            RetainedImport::load(transaction, export_id, deletion.tombstoned_at).await?
+        else {
             continue;
         };
         let records =
             load_projects(transaction, export_id, provider, &mut omitted, Some(&ids)).await?;
         for record in records {
-            let project = record.project;
-            let aggregate = project.ai_project_id.as_entity_ref().to_string();
+            let aggregate = record.project.ai_project_id.as_entity_ref().to_string();
             let mut repair = repair(
                 transaction,
                 deletion,
                 import.owner,
                 ("project", &aggregate),
                 ([PROJECT_ADDED, PROJECT_UPDATED], None),
-                &project,
+                &record.project,
             )
             .await?;
             stale.append(&mut repair.stale);
             if repair.again {
-                facts.push(ArchiveEventFact::ProjectUpdated(AiProjectUpdated {
-                    import_provenance: import.provenance(provider, record.stamp),
-                    content_digest: digest(&project)?,
-                    project,
-                    extensions: Extensions::new(),
-                }));
+                facts.push(import.project_fact(provider, record)?);
             }
         }
     }
@@ -380,13 +395,15 @@ async fn conversations(
     let mut again = Vec::new();
     let mut stale = Vec::new();
     for (export_id, ids) in earliest_retained(transaction, "conversation", ids).await? {
-        let Some(import) = RetainedImport::load(transaction, export_id, deletion).await? else {
+        let Some(import) =
+            RetainedImport::load(transaction, export_id, deletion.tombstoned_at).await?
+        else {
             continue;
         };
         let import = Arc::new(import);
         for id in ids {
             let loaded = import
-                .conversation(transaction, deletion, provider, id)
+                .conversation(transaction, provider, id, deletion.max_event_bytes)
                 .await?;
             let Some(conversation) = loaded else {
                 continue;
@@ -421,7 +438,9 @@ async fn artifacts(
     let mut stale = Vec::new();
     let mut omitted = Omitted::default();
     for (export_id, ids) in earliest_retained(transaction, "artifact", ids).await? {
-        let Some(import) = RetainedImport::load(transaction, export_id, deletion).await? else {
+        let Some(import) =
+            RetainedImport::load(transaction, export_id, deletion.tombstoned_at).await?
+        else {
             continue;
         };
         let records = load_artifacts(

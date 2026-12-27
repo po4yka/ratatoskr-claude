@@ -24,6 +24,7 @@ stops the publisher and the process.
 - An import, or a reparse that changed rows, adds its facts in the transaction that persists the rows: the
   archive-imported fact, then one per project, conversation and Artifact. The first observation is `added`, a
   changed record is `updated`, and an unchanged revision adds nothing.
+  A [restatement](#restatement) adds an unchanged subject again.
 - The owner is the Platform user of the archive account. An account without a mapping emits no fact.
 - Every subject fact carries the export digest and the parser name and version, and references instead of raw
   archive bytes.
@@ -69,6 +70,33 @@ stops the publisher and the process.
 - A project, conversation or Artifact fact whose envelope is larger than `RATATOSKR__RECEIPT__MAX_EVENT_BYTES` (default
   8000000, range 65536 to 8388608) is not enqueued. The operation report then warns
   `ai_archive.facts.too_large`.
+
+## Restatement
+
+Knowledge deletes what it holds when a user deletes an item from the library. When the user brings the item back, Knowledge
+asks for the present content again, because an import of unchanged content announces nothing.
+
+- `POST /internal/library/restatements` on the receipt listener takes
+  `{"owner": "<uuid>", "family": "ai_archive_conversation", "source_id": "<uuid>"}`, or the family `ai_archive_project`.
+  The id is the `ai_conversation_id` or the `ai_project_id` of the facts. An unknown member is refused.
+- It answers only a loopback peer. Any other peer, and a peer that is not known, gets the answer of an unknown route:
+  `404` with an empty body. Edge does not proxy the route.
+
+| Answer | When |
+|---|---|
+| `200` `{"state": "stated"}` | One `ai_archive.conversation.updated.v1` or `ai_archive.project.updated.v1` with the present content is in the outbox, with a new event id and the present time |
+| `200` `{"state": "unavailable"}` | The archive that is the evidence of the content was never announced, or was announced to another user before the mapping changed, or the subject cannot be projected, or its fact is over the event limit |
+| `400` `claude.library.invalid_request` | The body, or the family |
+| `404` `claude.library.source_not_found` | The source is unknown, of another user or deleted, or the user has no account in the mapping. The answers are equal |
+| `503` `claude.archive.unavailable` | The database failed, or an import or a deletion of the account kept the caller waiting for more than 5 s. Nothing was queued |
+
+- Each call adds a fact, also the second one for the same content. The fact is built from the stored rows with the rules
+  above and names the earliest archive that shows the present content.
+- The outbox stores one payload of a type once. The key of a restated row therefore also covers its event id, and the
+  earlier rows stay, so a deletion finds every stream copy and asks Edge to erase it.
+- Only the named source goes out. The conversations of a project, the project of a conversation and the archive are not
+  announced with it.
+- No other content changes, so the next import still compares with the same content.
 
 ## Publication
 
@@ -144,4 +172,5 @@ Tests: `crates/claude-archive/tests/events.rs`, `crates/claude-archive/tests/con
 `crates/claude-archive/tests/inbox_prefix.rs`, `crates/claude-archive/tests/stream_sequence.rs`,
 `crates/claude-archive/tests/stream_erasure_in_flight.rs`,
 `crates/claude-archive/tests/stream_erasure_request.rs`, `crates/claude-archive/tests/tombstone_ack.rs`,
-`services/claude-archive/tests/tombstone_ack_broker.rs`.
+`services/claude-archive/tests/tombstone_ack_broker.rs`,
+`services/claude-archive/tests/library_restatements.rs`.

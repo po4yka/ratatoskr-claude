@@ -44,6 +44,7 @@ pub mod lifecycle_commands;
 pub mod operation_cancels;
 pub mod operator_commands;
 mod read_api;
+mod restatements;
 pub mod workers;
 
 /// The deployable role this process serves, one of one.
@@ -158,29 +159,33 @@ const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
 /// The HTTP stream cannot outrun the archive reader by more than this bound.
 const RECEIPT_PIPE_BYTES: usize = 64 * 1024;
 
-/// Verified local dependencies of the Platform receipt route and the read routes.
+/// Verified local dependencies of the routes on the receipt listener.
 #[derive(Debug, Clone)]
 pub struct PlatformReceiptState {
     database: Database,
     blob_store: BlobStore,
     platform_accounts: HashMap<Uuid, Uuid>,
     max_archive_bytes: u64,
+    max_event_bytes: usize,
 }
 
 impl PlatformReceiptState {
-    /// Creates the state used by a loopback Platform receipt listener.
+    /// Creates the state used by a loopback Platform receipt listener. `max_event_bytes` is the
+    /// limit of the importer, so a source goes out again only where an import would announce it.
     #[must_use]
     pub fn new(
         database: Database,
         blob_store: BlobStore,
         platform_accounts: &[(Uuid, Uuid)],
         max_archive_bytes: u64,
+        max_event_bytes: usize,
     ) -> Self {
         Self {
             database,
             blob_store,
             platform_accounts: platform_accounts.iter().copied().collect(),
             max_archive_bytes,
+            max_event_bytes,
         }
     }
 }
@@ -209,7 +214,7 @@ pub fn admin_router(
 }
 
 /// Builds the private Platform receipt router, served on the receipt listener only, with the read
-/// routes that Edge calls for a user.
+/// routes that Edge calls for a user and the internal route that Knowledge calls.
 ///
 /// The receipt route and the capability probe share one sub-router, so the capability is
 /// advertised exactly while the receipt works, and the operator plane is never reachable on this
@@ -226,6 +231,7 @@ pub fn receipt_router(receipt: PlatformReceiptState) -> Router {
             get(receipt_capabilities).fallback(method_not_allowed),
         )
         .merge(read_api::router())
+        .merge(restatements::router())
         .with_state(Arc::new(receipt))
         .layer(middleware::from_fn(no_store))
 }

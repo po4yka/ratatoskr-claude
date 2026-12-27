@@ -150,6 +150,7 @@ fn serves_the_receipt_and_the_operator_plane_on_separate_listeners() {
         .unwrap_or_else(|| service.running.fail("the receipt listener does not answer"));
     let operator_on_receipt = get_health(receipt, "/health/live");
     let capability_on_operator = get_health(operator, "/v1/capabilities");
+    let restatements = get_health(receipt, "/internal/library/restatements");
 
     assert!(
         capabilities.contains("\"service\":\"claude\"")
@@ -160,6 +161,11 @@ fn serves_the_receipt_and_the_operator_plane_on_separate_listeners() {
         operator_on_receipt.map(|(status, _)| status),
         Some(404),
         "the receipt port never serves the operator plane"
+    );
+    assert_eq!(
+        restatements.map(|(status, _)| status),
+        Some(405),
+        "the listener knows that its caller is on this host, and refuses the method only"
     );
     assert_eq!(
         capability_on_operator.map(|(status, _)| status),

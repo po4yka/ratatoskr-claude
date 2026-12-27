@@ -263,6 +263,7 @@ async fn tokio_main() -> Result<(), ExitCode> {
             blob_store,
             &config.receipt.platform_accounts,
             config.limits.max_archive_bytes,
+            config.receipt.max_event_bytes,
         ),
         move || metrics_handle.render(),
         drain_limit,
@@ -386,7 +387,9 @@ async fn serve_listeners(
     .into_future();
     let receipt = axum::serve(
         listeners.receipt,
-        ratatoskr_claude_archive_service::receipt_router(receipt),
+        // A route of this listener answers only callers on this host, so it needs the peer.
+        ratatoskr_claude_archive_service::receipt_router(receipt)
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(drained(shutdown_rx))
     .into_future();

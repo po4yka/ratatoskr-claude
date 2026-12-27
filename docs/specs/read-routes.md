@@ -1,7 +1,8 @@
 # Read routes
 
 What a user can read from their archive. The receipt listener serves the routes under `/v1/claude` for Platform's
-Edge, which proxies the path unchanged. The route in Edge belongs to `ratatoskr-platform`.
+Edge, which proxies the path unchanged. The route in Edge belongs to `ratatoskr-platform`. The listener also has the internal
+route of a [restatement](claude-knowledge-events.md#restatement), for a caller on this host.
 
 | Route | Answer | Example |
 |---|---|---|
