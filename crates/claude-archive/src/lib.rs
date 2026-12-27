@@ -68,6 +68,7 @@ pub use completeness::{
 pub use config::{
     AdminConfig, Config, ConfigError, Limits, ReceiptConfig, StorageConfig, TelemetryConfig,
 };
+pub use contract_projection::{Restatement, SourceFamily};
 pub use database::{Database, PersistenceError};
 pub use events::{ArchiveEventError, ArchiveEventFact, ArchiveOutbox, OutboxEvent};
 pub use export_projection::{

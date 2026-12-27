@@ -79,6 +79,16 @@ pub struct ArchiveOutbox<'a> {
     database: &'a Database,
 }
 
+/// What happens to a fact whose payload is stored already.
+enum Repeat<'a> {
+    /// The stored event stays, and nothing is added.
+    Keep,
+    /// The stored event leaves, and its stream copy is erased for this request.
+    Replace(&'a ErasureRequest),
+    /// The stored event stays, and the new one is added.
+    Add,
+}
+
 impl<'a> ArchiveOutbox<'a> {
     /// Creates an outbox writer over Claude Archive-owned storage.
     #[must_use]
@@ -170,7 +180,22 @@ impl<'a> ArchiveOutbox<'a> {
         fact: &ArchiveEventFact,
         occurred_at: WireTimestamp,
     ) -> Result<OutboxEvent, ArchiveEventError> {
-        Self::enqueue_with(transaction, fact, occurred_at, None).await
+        Self::enqueue_with(transaction, fact, occurred_at, Repeat::Keep).await
+    }
+
+    /// Stores one event for an unchanged subject that is stated again, in a caller-owned
+    /// transaction. It stands beside every earlier event with the same payload, which stays because
+    /// a deletion finds the stream copies through the rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ArchiveEventError`] when the fact cannot be encoded or the insert fails.
+    pub(crate) async fn enqueue_restated_in(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        fact: &ArchiveEventFact,
+        occurred_at: WireTimestamp,
+    ) -> Result<OutboxEvent, ArchiveEventError> {
+        Self::enqueue_with(transaction, fact, occurred_at, Repeat::Add).await
     }
 
     /// Builds and stores one event that announces a subject again, in a caller-owned transaction.
@@ -192,22 +217,29 @@ impl<'a> ArchiveOutbox<'a> {
         occurred_at: WireTimestamp,
         erasure: &ErasureRequest,
     ) -> Result<OutboxEvent, ArchiveEventError> {
-        Self::enqueue_with(transaction, fact, occurred_at, Some(erasure)).await
+        Self::enqueue_with(transaction, fact, occurred_at, Repeat::Replace(erasure)).await
     }
 
     async fn enqueue_with(
         transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         fact: &ArchiveEventFact,
         occurred_at: WireTimestamp,
-        replace_identical: Option<&ErasureRequest>,
+        repeat: Repeat<'_>,
     ) -> Result<OutboxEvent, ArchiveEventError> {
         let event_id = EventId::new_v7();
         let envelope = build_envelope(event_id, fact, occurred_at, &event_id.as_entity_ref())?;
         let (aggregate_type, aggregate_id) = fact.aggregate()?;
         let envelope_json =
             serde_json::to_value(&envelope).map_err(|_| ArchiveEventError::Identifier)?;
-        let payload_digest = Sha256::digest(serde_json::to_vec(&envelope.payload)?).to_vec();
-        if let Some(erasure) = replace_identical {
+        let mut hasher = Sha256::new();
+        hasher.update(serde_json::to_vec(&envelope.payload)?);
+        if matches!(repeat, Repeat::Add) {
+            // The digest only keeps one payload from being stored twice, so the event id in it
+            // makes this row one of its own.
+            hasher.update(event_id.0.as_bytes());
+        }
+        let payload_digest = hasher.finalize().to_vec();
+        if let Repeat::Replace(erasure) = repeat {
             let replaced: Vec<uuid::Uuid> = sqlx::query_scalar(
                 "select event_id from claude_archive.outbox_events
                  where event_type = $1 and payload_digest = $2",

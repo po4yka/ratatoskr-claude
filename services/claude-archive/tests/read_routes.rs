@@ -56,6 +56,7 @@ impl Setup {
             store.clone(),
             &[(owner, account), (stranger, other)],
             1024,
+            8_000_000,
         ));
         let worker = synthetic_import::worker(&db, &store, PlatformUsers::new(&[(owner, account)]));
         Self {

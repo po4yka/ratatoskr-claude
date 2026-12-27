@@ -241,6 +241,7 @@ async fn platform_archive_receipt_route_is_available() {
         store,
         &[(platform_user, archive_account)],
         1024,
+        8_000_000,
     ));
 
     let status = post_receipt(router).await;
@@ -303,6 +304,7 @@ impl ReceiptFixture {
             store,
             &[(platform_user, archive_account)],
             RECEIPT_LIMIT,
+            8_000_000,
         ));
         Self {
             database,

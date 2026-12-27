@@ -483,7 +483,7 @@ const MAX_POSITION: i64 = 253_402_300_799_999_999;
 
 /// Why a request got no document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
+pub(crate) enum Refusal {
     Unauthenticated,
     Invalid,
     NoConversation,
@@ -492,6 +492,8 @@ enum Refusal {
     NoArtifact,
     NoVersion,
     NoImport,
+    NoSource,
+    InvalidRestatement,
     NoRoute,
     MethodNotAllowed,
     Unavailable,
@@ -546,6 +548,16 @@ impl Refusal {
                 StatusCode::NOT_FOUND,
                 "claude.artifact_version.not_found",
                 "The version of the Artifact does not exist.",
+            ),
+            Self::NoSource => (
+                StatusCode::NOT_FOUND,
+                "claude.library.source_not_found",
+                "The source does not exist.",
+            ),
+            Self::InvalidRestatement => (
+                StatusCode::BAD_REQUEST,
+                "claude.library.invalid_request",
+                "The request to state a source again is not valid.",
             ),
             Self::NoImport => (
                 StatusCode::NOT_FOUND,

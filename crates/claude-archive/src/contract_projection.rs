@@ -36,6 +36,7 @@ mod attachments;
 mod loaders;
 mod messages;
 mod reannounce;
+mod restate;
 
 use crate::events::contract_blob_ref;
 use crate::{
@@ -47,6 +48,7 @@ use loaders::{
     load_conversations, load_projects, observed_conversations, project_fact,
 };
 pub(crate) use reannounce::{Deletion, Survivors, reannounce};
+pub use restate::{Restatement, SourceFamily};
 
 /// What the import head needs to know about the report the caller just persisted.
 #[derive(Debug, Clone)]
